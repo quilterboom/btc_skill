@@ -41,6 +41,10 @@ from __future__ import annotations
 from typing import List, Dict, Optional
 from collections import Counter, defaultdict
 
+# ★ 成本基准口径统一走 cost_basis_view（零依赖公共模块，web/ 与 scripts/ 共用）。
+#   不要在这里自己再写一份 —— 改口径要改一个地方。
+from cost_basis_view import cost_basis as _cost_basis
+
 # 错误分类
 MISTAKE_TYPES = {
     "PREMATURE_ENTRY": "过早入场",
@@ -97,17 +101,34 @@ def _px_eq(a, b) -> bool:
 
 
 def _detect_no_breakeven(rec: Dict) -> bool:
-    """真·「TP1 后没推保本」：TP1 命中了，但保护止损**没有**移到入场价。
+    """真·「TP1 后没推保本」：TP1 命中了，但保护止损**没有**移到真实成本位。
 
     旧实现把 BE_STOPPED（保本被打回）整个当成这一类 —— 方向反了。
-    正确判据只看两个字段：tp1_hit 为真 且 active_sl != entry。
+    判据只看两个字段：tp1_hit 为真 且 active_sl != 成本基准。
+
+    ★ 成本基准必须是 fill_px 不是 entry（2026-11-24 修）：
+      hammer 秒级市价成交会追价（实测 +150~475 点），`active_sl` 推到的可能是
+      计划 entry 而不是真实成本 fill_px —— 那样「保本」位实际在亏
+      （skill `btc-position-ops`「成本基准」章节的铁律）。
+
+      旧实现比 `active_sl != entry`，两处出错：
+        1. **误判**：active_sl 推到 fill_px（真成本，正确）但 != entry（计划价）
+           → 被判「没推保本」，其实推对了。实测 1 笔。
+        2. **漏判**：active_sl == entry（计划价）但 != fill_px（真成本）
+           → 「保本」推到计划价、真实成本更高，是**名义保本实际在亏**，
+           该判却没判。实测 3 笔（BTC_USDT-1792856706 / -1793326514 / -1793371517），
+           追价 227~390 点，cost_basis 回填对它们标的
+           `outcome_fill_basis=SL_STOPPED` 正是同一结论。
+
+    现口径：`active_sl` vs `cost_basis`（fill_px 优先，缺则 entry）。
     """
     if not rec.get("tp1_hit"):
         return False
-    entry, active = _f(rec.get("entry")), _f(rec.get("active_sl"))
-    if entry is None or active is None:
+    cost = _cost_basis(rec)
+    active = _f(rec.get("active_sl"))
+    if cost is None or active is None:
         return False
-    return not _px_eq(active, entry)
+    return not _px_eq(active, cost)
 
 
 def _detect_anti_stop(rec: Dict) -> bool:

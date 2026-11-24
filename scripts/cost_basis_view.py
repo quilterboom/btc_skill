@@ -76,6 +76,32 @@ def is_stale(rec: Dict[str, Any]) -> bool:
     return bool(isinstance(rec, dict) and rec.get("net_usd_fill_basis") is not None)
 
 
+def cost_basis(rec: Dict[str, Any]) -> Optional[float]:
+    """★ 该笔单的**真实成本基准价**（保本/止损/盈亏该跟谁比）。
+
+    口径铁律（skill `btc-position-ops`「成本基准」章节）：
+      - `fill_px` = 真实成交价 → **成本基准的首选**
+      - `entry`   = 计划入场价 → 只有没有 fill_px 时才用
+      - `active_sl` / `sl` / `exit_px` 都必须跟这个基准比
+
+    为什么必须先取 fill_px：hammer 秒级市价成交会**追价**（实测 +150~475 点），
+    `active_sl` 推到的是**真实成本**（fill_px），而 `entry` 还停在计划价。
+    拿 `active_sl` 去比 `entry` → 追价单全部被判成「保本没推」**（误判）**。
+
+    实测：生产账本 55 笔 entry != fill_px，其中 **42 笔** active_sl == fill_px
+    （保本确实推到真成本）却被误判 —— 修口径前 NO_BREAKEVEN 计数虚高 42 笔。
+    """
+    if not isinstance(rec, dict):
+        return None
+    for key in ("fill_px", "entry"):
+        v = rec.get(key)
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, (int, float)):
+            return float(v)
+    return None
+
+
 def is_ghost_fill(rec: Dict[str, Any]) -> bool:
     """★ 该记录是不是「幽灵成交」（从未真正发生过的 hammer 交易）。
 
