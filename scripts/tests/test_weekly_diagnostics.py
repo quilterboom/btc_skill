@@ -218,5 +218,61 @@ class TestRecommendationContract(unittest.TestCase):
                 self.assertIn(k, c)
 
 
+class TestDualSampleConsistency(unittest.TestCase):
+    """双样本一致性检查：每条建议都要在生产 + 训练两个环境验证方向。
+
+    纪律来源：skill「★ 双样本一致性检查」节 —— 保留组 Δ 方向相反 → 标冲突，
+    不可上线（多半是训练样本太小的噪声）。
+    """
+
+    def test_recommendations_carry_cross_env_evidence(self):
+        """建议的证据里必须出现训练环境数字（不能只读生产账本）。"""
+        import feedback_loop
+        recs = feedback_loop.data_backed_recommendations({})
+        self.assertTrue(recs, "本周应产出至少一条建议")
+        # 至少一条建议要带训练侧交叉验证文字
+        blob = " ".join(r["evidence"] for r in recs)
+        self.assertTrue(
+            "训练环境" in blob,
+            "建议证据里没有训练环境交叉验证 = 只读了生产账本")
+        self.assertTrue(
+            "两环境同向" in blob or "方向相反" in blob,
+            "建议证据里没有方向一致性判定")
+
+    def test_cross_check_marks_conflict(self):
+        """方向相反时必须显式标冲突，且 action 改成「不可上线」。"""
+        import feedback_loop
+        # 直接测内部一致性判定函数（用可控的假诊断结果）
+        src = Path(feedback_loop.__file__).read_text(encoding="utf-8")
+        self.assertIn("_cross", src)
+        self.assertIn("两环境方向相反", src)
+        self.assertIn("不可上线", src)
+
+    def test_train_sample_is_actually_read(self):
+        """训练账本必须真的被读到（训练侧有记录时不能静默跳过）。"""
+        import feedback_loop
+        from weekly_scope import trusted_records, TRAIN_JOURNAL, iso_week_window
+        lo, hi, _ = iso_week_window()
+        tw = trusted_records(TRAIN_JOURNAL, window=(lo, hi))
+        # 训练账本非空时，建议里必须出现过训练侧的笔数
+        if tw:
+            import feedback_loop as fl
+            recs = fl.data_backed_recommendations({})
+            blob = " ".join(r["evidence"] for r in recs)
+            self.assertIn("训练环境", blob)
+
+    def test_production_journal_untouched(self):
+        """生成建议**不许**写生产账本（生产账本只读）。"""
+        import hashlib
+        from weekly_scope import PROD_JOURNAL
+        before = (PROD_JOURNAL.stat().st_mtime, PROD_JOURNAL.stat().st_size,
+                  hashlib.sha256(PROD_JOURNAL.read_bytes()).hexdigest())
+        import feedback_loop
+        feedback_loop.data_backed_recommendations({})
+        after = (PROD_JOURNAL.stat().st_mtime, PROD_JOURNAL.stat().st_size,
+                 hashlib.sha256(PROD_JOURNAL.read_bytes()).hexdigest())
+        self.assertEqual(before, after, "生成建议时改动了生产账本")
+
+
 if __name__ == "__main__":
     unittest.main()

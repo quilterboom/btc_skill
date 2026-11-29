@@ -340,23 +340,57 @@ def data_backed_recommendations(analysis_result: dict) -> list:
     口径全部走 weekly_scope / weekly_diagnostics（与看板、tracker 同源），
     不自建统计。**不给没有回测支撑的参数值** —— 只给「该改哪一处 + 为什么 +
     需要先跑什么验证」。
+
+    ★ 2026-11-29 加**双样本一致性检查**（skill「★ 双样本一致性检查」节）：
+      每条建议同时在生产 + 训练两个环境跑同一套诊断，方向相反 → 标冲突、
+      不可上线；方向一致 → 在证据里显式写出训练侧数字。
+      「训练环境生成优化建议」不能只读生产账本 —— 训练账本才是同源可回放样本。
     """
     recs: list = []
     try:
-        from weekly_scope import iso_week_window, trusted_records
+        from weekly_scope import (iso_week_window, trusted_records,
+                                  PROD_JOURNAL, TRAIN_JOURNAL)
         from weekly_diagnostics import diagnose
     except Exception as e:      # pragma: no cover
         print(f"⚠ 数据驱动建议不可用: {e}")
         return recs
 
     lo, hi, _ = iso_week_window()
-    week = trusted_records(window=(lo, hi))
+    week = trusted_records(PROD_JOURNAL, window=(lo, hi))
     d = diagnose(week)
     fd = d["fee_drag"]
     paths = d["paths"]
     ep = d["ema_precondition"]
     el = d["ema_latency"]
     tp1 = d["tp1"]
+
+    # ── 训练环境同源样本（双样本一致性检查用）──────────────────────────
+    try:
+        tw = trusted_records(TRAIN_JOURNAL, window=(lo, hi))
+        td = diagnose(tw) if tw else None
+    except Exception as e:      # pragma: no cover
+        print(f"⚠ 训练侧诊断不可用: {e}")
+        td = None
+
+    def _cross(path_name: str) -> tuple[str, bool | None]:
+        """返回（训练侧证据文字, 方向是否一致）。
+
+        方向一致 = 生产与训练在同一出场路径上的「每笔毛收益」符号相同。
+        返回 None 表示训练侧无该路径样本 → 无法做一致性判断（不判冲突）。
+        """
+        if not td:
+            return "", None
+        tp = td["paths"].get(path_name)
+        if not tp or tp["n"] < 3:
+            return "", None
+        pp = paths.get(path_name)
+        if not pp or pp["n"] < 3:
+            return "", None
+        same = (pp["avg_gross_usd"] >= 0) == (tp["avg_gross_usd"] >= 0)
+        txt = (f"训练环境同路径 {tp['n']} 笔、每笔毛 {tp['avg_gross_usd']:+.2f}U"
+               f"（生产 {pp['avg_gross_usd']:+.2f}U）→ "
+               + ("两环境同向" if same else "★ 两环境方向相反"))
+        return txt, same
 
     # ── 建议 1：出场机制（本周最大的可优化项）─────────────────────────
     ema = paths.get("EMA 预警")
@@ -370,6 +404,8 @@ def data_backed_recommendations(analysis_result: dict) -> list:
                        f"持仓中位 {t1['hold_median_h']}h")
         else:
             tp1_cmp = "而本周 TP1 命中路径 **0 笔**（无样本，不能引用其历史均值）"
+        ema_x, ema_same = _cross("EMA 预警")
+        ema_conflict = (ema_same is False)
         recs.append({
             "title": "出场机制：EMA 预警退化成「首个盈利 tick 就减 70%」",
             "evidence": (
@@ -380,10 +416,14 @@ def data_backed_recommendations(analysis_result: dict) -> list:
                 f"（{fd['n']} 笔 × {fd['fee_per_trade']}U）→ "
                 f"每笔毛 {fd['avg_gross_usd']:+.2f}U 覆盖不了手续费。"
                 f"预警延迟中位 {el['latency_median_s']}s、触发时浮盈中位 {el['profit_pts_median']} 点。"
+                + (f"{ema_x}。" if ema_x else "")
             ),
-            "action": ("先验证「预警减仓比例/触发门槛」这一个变量，别同时动 SL/TP："
-                       "跑 EMA 预警参数回测（70% → 不减 / 30% / 50%）看每笔毛收益是否越过 4.85U 手续费线"),
-            "precondition": "必须先跑回测 + 保真度自检（回放 A 档与账本一致率 ≥70%、中位误差 ≤2U）",
+            "action": (("★ 两环境方向相反 → 本条不可上线，标「等真实数据」，生产与训练配置都不动。"
+                       if ema_conflict else
+                       "先验证「预警减仓比例/触发门槛」这一个变量，别同时动 SL/TP："
+                       "跑 EMA 预警参数回测（70% → 不减 / 30% / 50%）看每笔毛收益是否越过 4.85U 手续费线")),
+            "precondition": ("必须先跑回测 + 保真度自检（回放 A 档与账本一致率 ≥70%、中位误差 ≤2U）"
+                             + ("；且两环境方向必须一致" if ema_same else "")),
             "objective_impact": "净盈亏↑ + 盈亏比↑（每笔毛越过手续费线才谈得上正收益）",
             "risk": "减仓比例放宽 → 回撤↑；不设门槛 → 仍会被手续费吃掉",
         })
@@ -391,6 +431,8 @@ def data_backed_recommendations(analysis_result: dict) -> list:
     # ── 建议 2：guard 主动防御 ───────────────────────────────────────
     g = paths.get("guard 主动防御")
     if g and g["n"] >= 3:
+        g_x, g_same = _cross("guard 主动防御")
+        g_conflict = (g_same is False)
         recs.append({
             "title": "guard 主动防御：本周每笔必亏，占亏损大头",
             "evidence": (
@@ -398,9 +440,12 @@ def data_backed_recommendations(analysis_result: dict) -> list:
                 f"每笔毛 {g['avg_gross_usd']:+.2f}U，持仓中位 {g['hold_median_h']}h。"
                 f"已知机制（btc-position-ops/references/2026-11-16-guard-path-always-loses.md）："
                 f"guard 触发时价格已在成本下方，代码却推保本 → 下一 tick 必被打掉。"
+                + (f"{g_x}。" if g_x else "")
             ),
-            "action": ("不改参数，先跑「guard 只锁亏、不推 active_sl」的 1m 反事实，"
-                       "同时对比生产/训练两个环境的方向是否一致"),
+            "action": (("★ 两环境方向相反 → 本条不可上线，标「等真实数据」，生产与训练配置都不动。"
+                       if g_conflict else
+                       "不改参数，先跑「guard 只锁亏、不推 active_sl」的 1m 反事实，"
+                       "同时对比生产/训练两个环境的方向是否一致")),
             "precondition": ("★ 反事实两环境方向相反时按矛盾纪律不下结论，标「等真实数据」；"
                              "生产与训练必须同向才推进"),
             "objective_impact": "净盈亏↑ + 回撤↓",
@@ -410,6 +455,8 @@ def data_backed_recommendations(analysis_result: dict) -> list:
     # ── 建议 3：TP1 未命中路径（直出 SL/TP）───────────────────────────
     other = paths.get("其他（直出 SL/TP）")
     if other and other["n"] >= 3:
+        o_x, o_same = _cross("其他（直出 SL/TP）")
+        o_conflict = (o_same is False)
         recs.append({
             "title": "直出 SL/TP 的单：负毛且耗时最长，是纯亏损来源",
             "evidence": (
@@ -417,10 +464,13 @@ def data_backed_recommendations(analysis_result: dict) -> list:
                 f"每笔毛 {other['avg_gross_usd']:+.2f}U，持仓中位 {other['hold_median_h']}h"
                 f"（唯一正毛路径 TP1 命中为 {tp1['tp1_hit']['avg_gross_usd']:+.2f}U/笔、"
                 f"中位 {tp1['tp1_hit']['hold_median_h']}h）"
+                + (f"{o_x}。" if o_x else "")
             ),
-            "action": ("查这些单的入场质量：是否在 EMA 跌破前提已成立时进场"
+            "action": (("★ 两环境方向相反 → 本条不可上线，标「等真实数据」，生产与训练配置都不动。"
+                       if o_conflict else
+                       "查这些单的入场质量：是否在 EMA 跌破前提已成立时进场"
                        "（本周前提成立率 " + f"{(ep['pct'] if ep['pct'] is not None else 0):.0f}%"
-                       "），考虑在准入侧加「进场时已跌破 EMA」的过滤"),
+                       "），考虑在准入侧加「进场时已跌破 EMA」的过滤")),
             "precondition": "需要按「入场时 EMA 状态」分档统计（进/不进的样本各多少、毛收益差多少）再定阈值",
             "objective_impact": "净盈亏↑ + 胜率↑（减少负毛单）",
             "risk": "过滤过紧 → 样本变少、错过区间反弹",
