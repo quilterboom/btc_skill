@@ -208,8 +208,16 @@ def compute_edge_score(trades: List[Dict]) -> Optional[EdgeScore]:
             max_dd = dd
     # drawdown 用百分比（相对 initial + peak）
     # 这里没有 initial_balance，所以用 peak 作为分母（保守）
-    if peak > 0:
-        max_dd_pct = max_dd / peak
+    #
+    # ★ 2026-11-22 修两个静默虚高：
+    #  ① peak<=0（权益从未浮盈）→ 原来 max_dd_pct=0.0 → _normalize_dd(0)=**100 分满分**
+    #     = 一个亏 -83.74U 的周在「回撤」维度拿满分。改成 100%（最差）。
+    #  ② peak 极小时分母失真：周内先浮盈 0.95U 再回撤 85U → 85/0.95 = 4576%
+    #     这种废数字既没法读也不可比。分母改成 max(peak, max_dd) 并封顶 100%。
+    #     人类可读的回撤绝对值看 `max_drawdown_usd`（U），百分比只用于打分。
+    if max_dd > 0:
+        denom = max(peak, max_dd)
+        max_dd_pct = min(max_dd / denom, 1.0) if denom > 0 else 1.0
     else:
         max_dd_pct = 0.0
 
@@ -265,6 +273,7 @@ def compute_edge_score(trades: List[Dict]) -> Optional[EdgeScore]:
             "profit_factor": round(profit_factor, 2),
             "avg_win_loss": round(avg_win_loss, 2),
             "max_drawdown_pct": round(max_dd_pct, 4),
+            "max_drawdown_usd": round(max_dd, 2),
             "recovery_factor": round(recovery_factor, 2),
             "consistency_pct": round(consistency_pct, 4),
             "gross_profit": round(gross_profit, 2),

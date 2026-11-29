@@ -38,20 +38,53 @@ try:
 except ImportError:
     METRICS_TRACKER_AVAILABLE = False
 
-# Telegram Bot API（从环境变量或配置读取）
-TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
-TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '7097652385')  # liusir 的 chat_id
+# Telegram Bot API
+# ★ 2026-11-22 修：原来只读环境变量 TELEGRAM_BOT_TOKEN，而这个变量**从来没设置过**
+#   → 每周日 cron 都走「⚠ TELEGRAM_BOT_TOKEN 未设置，跳过通知」分支，
+#   周报**一次都没发出去过**（/root/data/tg_audit.log 里 0 条「周报」记录）。
+#   真正的 token 在 telegram.py 的 canonical 读取路径里：
+#     /root/.hermes/secrets/btc_tg.json  →  {token, chat_id}
+#   改用 telegram.load_token()/load_chat()（单一来源 + 自带 dry-run 闸门 + 审计留痕）。
+try:
+    sys.path.insert(0, '/root/skills/btc-gate-intraday-strategy/scripts')
+    from telegram import load_token as _tg_load_token, load_chat as _tg_load_chat
+    TELEGRAM_BOT_TOKEN = _tg_load_token() or ''
+    TELEGRAM_CHAT_ID = _tg_load_chat() or '7097652385'
+    _TG_CANONICAL = True
+except Exception as _e:      # pragma: no cover
+    TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
+    TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '7097652385')
+    _TG_CANONICAL = False
+    print(f"⚠ telegram.py 不可用（{_e}），退回环境变量")
 
 
-def send_telegram(message: str):
-    """发送 Telegram 消息"""
+def send_telegram(message: str, week_label: str = ''):
+    """发送 Telegram 消息。
+
+    ★ 2026-11-22：改用 canonical 发送路径（telegram.push）——
+      · 自动读 secrets 里的 token/chat_id（不再依赖不存在的环境变量）
+      · 自带 dry-run 闸门（BTCTG_DRYRUN=1 → 不真发，测试安全）
+      · 自带审计留痕（/root/data/tg_audit.log）
+      · 自带限流 + 幂等去重（push_once 用 week_label 做 key → 重跑 cron 不刷屏）
+    """
     if not TELEGRAM_BOT_TOKEN:
-        print(f"⚠ TELEGRAM_BOT_TOKEN 未设置，跳过通知")
+        print(f"⚠ Telegram token 不可用，跳过通知")
         print(f"消息内容:\n{message}")
-        return
+        return False
 
     import urllib.request
     import urllib.parse
+
+    # 幂等 key = ISO 周标签 → 同一天重跑 weekly_sync 不会重复推送
+    key = f"weekly_report:{week_label or 'unknown'}"
+    if _TG_CANONICAL:
+        try:
+            from telegram import push_once
+            ok = push_once(key, _markdown_to_html(message))
+            print(f"{'✓' if ok else '✗'} Telegram 通知{'已发送' if ok else '未发送（去重/限流/dry-run）'}")
+            return bool(ok)
+        except Exception as e:
+            print(f"⚠ canonical 发送失败（{e}），退回直连")
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     data = {
@@ -70,14 +103,53 @@ def send_telegram(message: str):
         result = json.loads(resp.read())
         if result.get('ok'):
             print(f"✓ Telegram 通知已发送")
-        else:
-            print(f"✗ Telegram 发送失败: {result}")
+            return True
+        print(f"✗ Telegram 发送失败: {result}")
     except Exception as e:
         print(f"✗ Telegram 发送异常: {e}")
+    return False
+
+
+def _markdown_to_html(md: str) -> str:
+    """把周报的 Markdown 转成 Telegram 合法 HTML。
+
+    ★ 为什么需要：telegram.push() 用 parse_mode=HTML，且**保留** <b>/<code>/<pre>
+      等合法标签。直接把带 `*粗体*` 和 ```代码块``` 的 Markdown 发过去会：
+      ① `*` 被当裸文本显示 ② 反引号不渲染 ③ 未转义的 `<`/`&` 让 TG 报 400。
+    这里只做周报实际用到的子集：*粗体* / `行内码` / ```代码块``` / 标题。
+    """
+    import re
+    out = []
+    in_block = False
+    for line in md.split('\n'):
+        if line.strip().startswith('```'):
+            out.append('</pre>' if in_block else '<pre>')
+            in_block = not in_block
+            continue
+        if in_block:
+            out.append(line)
+            continue
+        # 行内代码 → <code>
+        line = re.sub(r'`([^`]+)`', r'<code>\1</code>', line)
+        # *粗体* → <b>（非贪心，避免跨行）
+        line = re.sub(r'\*([^*\n]+)\*', r'<b>\1</b>', line)
+        out.append(line)
+    if in_block:
+        out.append('</pre>')
+    html = '\n'.join(out)
+    # 裸 < > & 转义（telegram._escape_html 会保留合法标签，这里先转义非标签的）
+    html = re.sub(r'&(?!(?:amp|lt|gt|quot);)', '&amp;', html)
+    html = re.sub(r'<(?![/a-zA-Z])', '&lt;', html)
+    return html
 
 
 def generate_weekly_report(analysis, recommendations, sync_result):
-    """生成周报"""
+    """生成周报
+
+    ★ 2026-11-22 口径收敛：报告标题与正文都明确「本周」= ISO 周窗口
+      （分析层已改成读周窗口，见 feedback_loop.analyze_production）。
+      累计值单列一行，不与周值混。
+    """
     now = datetime.now(TZ)
 
     # 统计本周数据
@@ -85,41 +157,40 @@ def generate_weekly_report(analysis, recommendations, sync_result):
     win_rate = analysis.get('win_rate', 0)
     total_net = analysis.get('total_net', 0)
     issues = analysis.get('issues', [])
+    week_label = analysis.get('week_label', '')
 
     # 生成 Markdown 格式
     # 2026-10-17 借鉴 HyperView 5 objective + Edge Score
-    report = f"""📊 *BTC 策略周报* ({now.strftime('%Y-%m-%d')})
+    report = f"""📊 *BTC 策略周报* ({now.strftime('%Y-%m-%d')}) · 周 {week_label}
 
-*本周表现:*
-• 总交易: {total_trades} 笔（已结算 {analysis.get('settled_trades', 0)}）
+*本周表现（{week_label}：周一 00:00 CST 起，按真实出场日归属）:*
+• 已结算可信笔数: {analysis.get('settled_trades', 0)}
 • 胜率: {win_rate:.1f}%
 • 净盈亏: {total_net:+.2f}U
+• 备查（当前代累计）: {analysis.get('cum_net_profit', 0):+.2f}U / {analysis.get('cum_trade_count', 0)} 笔 / 胜率 {analysis.get('cum_win_rate', 0)}%
+• 备查（全部历史累计，同看板总计卡）: {analysis.get('hist_net_profit', 0):+.2f}U / {analysis.get('hist_trade_count', 0)} 笔 / 胜率 {analysis.get('hist_win_rate', 0)}%
 
-*HyperView 5 Objective:*
-• net_profit:     {analysis.get('obj_net_profit', 0):+.2f}U
-• profit_factor:  {analysis.get('obj_profit_factor', 0):.2f}  (PF=3.0 满分)
-• win_rate:       {win_rate:.1f}%  (WR=60% 满分)
-• max_drawdown:   {analysis.get('obj_max_drawdown_pct', 0):.1f}%  (DD=0% 满分)
-• trade_count:    {analysis.get('settled_trades', 0)} 笔
+*五维指标（本周）:*
+• 净盈亏:     {analysis.get('obj_net_profit', 0):+.2f}U
+• 盈亏比:     {analysis.get('obj_profit_factor', 0):.2f}  (盈亏比 3.0 满分)
+• 胜率:       {win_rate:.1f}%  (胜率 60% 满分)
+• 最大回撤:   {analysis.get('obj_max_drawdown_usd', 0):.2f}U  (周内回撤)
+• 交易笔数:   {analysis.get('settled_trades', 0)} 笔
 """
 
-    # Edge Score（如果 analyze 算过）
+    # 边缘分（★ 与五维指标用同一批本周记录 → 不再出现两个胜率并存）
     try:
         from edge_score import compute_edge_score
-        from pathlib import Path
-        import json as _json
-        _trades = []
-        for _line in Path('/root/data/journal.jsonl').read_text().strip().split('\n'):
-            if not _line.strip(): continue
-            try: _trades.append(_json.loads(_line))
-            except: pass
+        from weekly_scope import iso_week_window, trusted_records, PROD_JOURNAL
+        lo, hi, _ = iso_week_window()
+        _trades = trusted_records(PROD_JOURNAL, window=(lo, hi))
         _es = compute_edge_score(_trades)
         if _es:
             report += f"""
-*Edge Score v2:*
-• Total: *{_es.total:.2f}* / 100 (样本 {_es.n_trades})
-• 胜率: {_es.components['win_rate']:.1f}  PF: {_es.components['profit_factor']:.1f}  赢/亏: {_es.components['avg_win_loss']:.1f}
-• 回撤: {_es.components['max_drawdown_pct']:.1f}  修复: {_es.components['recovery_factor']:.1f}  一致性: {_es.components['consistency_pct']:.1f}
+*边缘分 v2（本周）:*
+• 总分: *{_es.total:.2f}* / 100 (样本 {_es.n_trades})
+• 胜率: {_es.raw['win_rate']*100:.1f}%  盈亏比: {_es.raw['profit_factor']:.2f}  赢/亏: {_es.raw['avg_win_loss']:.2f}:1
+• 回撤: {_es.raw['max_drawdown_pct']*100:.1f}%  修复: {_es.raw['recovery_factor']:.2f}  一致性: {_es.raw['consistency_pct']*100:.1f}%
 """
     except Exception:
         pass
@@ -137,18 +208,22 @@ def generate_weekly_report(analysis, recommendations, sync_result):
         report += "无重大问题 ✓\n"
 
     report += f"""
-*优化建议:*
+*优化建议（数据驱动 · 来自本周账本）:*
 """
 
     if recommendations:
         for i, rec in enumerate(recommendations[:3], 1):  # 只显示前 3 条
-            impact = rec.get('objective_impact', '')
-            risk = rec.get('risk', '')
-            report += f"{i}. `{rec['param']}`: {rec['current']} → {rec['suggested']}\n"
-            if impact:
-                report += f"   Objective: {impact}\n"
-            if risk and risk != 'N/A':
-                report += f"   风险: {risk}\n"
+            report += f"{i}. *{rec.get('title', '')}*\n"
+            if rec.get('evidence'):
+                report += f"   证据: {rec['evidence']}\n"
+            if rec.get('action'):
+                report += f"   建议: {rec['action']}\n"
+            if rec.get('precondition'):
+                report += f"   前置: {rec['precondition']}\n"
+            if rec.get('objective_impact'):
+                report += f"   目标影响: {rec['objective_impact']}\n"
+            if rec.get('risk'):
+                report += f"   风险: {rec['risk']}\n"
     else:
         report += "本周无调整建议\n"
 
@@ -156,6 +231,7 @@ def generate_weekly_report(analysis, recommendations, sync_result):
 *同步状态:*
 备份位置: `{Path(sync_result.get('backup_dir', '')).name}`
 状态: {sync_result.get('status', 'unknown')}
+{sync_result.get('detail', '')}
 
 *下一步:*
 • 周一开盘后监控新参数表现
@@ -191,7 +267,7 @@ def run_weekly_sync():
         try:
             metrics = record_weekly_metrics()
             history = load_history()
-            report += f"\n\n*本周记录:*\n• 5 objective + Edge Score 已存到历史 (week {metrics['week_label']})\n• 当前累计 {len(history)} 周历史"
+            report += f"\n\n*本周记录:*\n• 五维指标 + 边缘分已存到历史 (week {metrics['week_label']})\n• 当前累计 {len(history)} 周历史"
             if len(history) >= 2:
                 report += f"\n\n*趋势 (周环比):*\n```\n{format_trend_report(history)}\n```"
         except Exception as e:
@@ -203,7 +279,7 @@ def run_weekly_sync():
     print("=" * 60)
     print(report)
 
-    send_telegram(report)
+    send_telegram(report, week_label=analysis.get('week_label', ''))
 
     print("\n✓ 周度同步完成")
 

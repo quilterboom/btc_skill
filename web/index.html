@@ -3164,7 +3164,15 @@ function renderMetricsTrend() {
     fetch("/api/metrics/history", {cache: "no-store"}).then(r => r.json()),
     fetch("/api/metrics/baselines", {cache: "no-store"}).then(r => r.json()),
   ]).then(([histD, baseD]) => {
-    const hist = (histD.history || []).slice().sort((a, b) => (a.week_label || "").localeCompare(b.week_label || ""));
+    // ★ 2026-11-22：只取 scope='week_iso' 的行（周值）。
+    //   旧行（scope 缺失 = 累计口径当周值）会污染趋势图 → 排除。
+    const allHist = (histD.history || []).slice().sort((a, b) => (a.week_label || "").localeCompare(b.week_label || ""));
+    const weekHist = allHist.filter(m => m.scope === "week_iso");
+    const hist = weekHist.length ? weekHist : allHist;
+    // 回撤单位：周行用 U（百分比对「从 0 起、多数为负」的周序列无意义），旧行/baseline 用 %
+    const ddOf = (m) => (m && m.scope === "week_iso" && m.obj_max_drawdown_usd != null)
+      ? m.obj_max_drawdown_usd : (m ? m.obj_max_drawdown_pct : null);
+    const ddUnit = (m) => (m && m.scope === "week_iso" && m.obj_max_drawdown_usd != null) ? "U" : "%";
     const baselines = baseD.baselines || [];
 
     if (hist.length === 0 && baselines.length === 0) {
@@ -3223,7 +3231,7 @@ function renderMetricsTrend() {
           ${metricCard("PnL",   latest ? latest.obj_net_profit : null,    baseline ? baseline.obj_net_profit : null, metricFormatters.pnl, latest && latest.obj_net_profit >= 0 ? "var(--green)" : "var(--red)")}
           ${metricCard("盈亏比",  latest ? latest.obj_profit_factor : null, baseline ? baseline.obj_profit_factor : null, metricFormatters.pf)}
           ${metricCard("胜率",   latest ? latest.obj_win_rate : null,      baseline ? baseline.obj_win_rate : null, metricFormatters.wr)}
-          ${metricCard("回撤",   latest ? latest.obj_max_drawdown_pct : null, baseline ? baseline.obj_max_drawdown_pct : null, metricFormatters.dd, "var(--red)")}
+          ${metricCard("回撤",   ddOf(latest), ddOf(baseline), metricFormatters.dd, "var(--red)")}
           ${metricCard("N 笔",  latest ? latest.obj_trade_count : null,   baseline ? baseline.obj_trade_count : null, metricFormatters.n)}
         </div>
       </div>
@@ -3292,7 +3300,7 @@ function renderMetricsTrend() {
           <td class="num" style="color:${m.obj_net_profit >= 0 ? "var(--green)" : "var(--red)"}">${m.obj_net_profit >= 0 ? "+" : ""}${m.obj_net_profit.toFixed(1)}U</td>
           <td class="num">${m.obj_profit_factor.toFixed(2)}</td>
           <td class="num">${m.obj_win_rate.toFixed(1)}%</td>
-          <td class="num" style="color:var(--red)">${m.obj_max_drawdown_pct.toFixed(1)}%</td>
+          <td class="num" style="color:var(--red)">${ddOf(m) != null ? ddOf(m).toFixed(1) : "—"}${ddUnit(m)}</td>
           <td class="num">${m.obj_trade_count}</td>
           <td class="num" style="color:${esColor}; font-weight:bold">${es != null ? es.toFixed(1) : "—"}</td>
         </tr>`;

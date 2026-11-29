@@ -6,9 +6,18 @@ weekly_metrics_tracker.py — 每周记录 5 objective + Edge Score
 每周日 cron 跑一次（跟 weekly_sync 同步），把数字存到 JSONL 文件。
 后续 dashboard 可以画趋势线：Edge Score 是不是从 39.95 升到 50+。
 
-数据流：
+数据流:
   weekly_sync.py → 5 objective + Edge Score → weekly_metrics.jsonl
   daily_report.py / 前端 → 读 trend 数据 → 画图
+
+★ 2026-11-22 口径收敛（修 11-15 周报暴露的「周报口径是错的」）：
+  原来这里算的是**当前代累计**（10 月起全量），却按周标签入库
+  → W46 存的是 +112.81U / 58 笔，实际本周是 28 笔 / -125.75U，
+    dashboard 的周趋势图画的是「累计曲线」而不是「周曲线」。
+  现在：主数字 = **本周 ISO 周窗口**（周一 00:00 CST 起，按真实出场日归属），
+        累计值单独放在 `cum_*` 字段备查，两者不混。
+
+  **周口径的唯一来源是 `weekly_scope.py`** —— 别在这里重写一遍周定义。
 """
 from __future__ import annotations
 import sys
@@ -22,6 +31,10 @@ from typing import Dict, List, Optional
 TZ = timezone(timedelta(hours=8))
 TRACKER_FILE = Path('/root/data/weekly_metrics.jsonl')
 
+_SD = Path(__file__).resolve().parent
+if str(_SD) not in sys.path:
+    sys.path.insert(0, str(_SD))
+
 
 def record_weekly_metrics(week_label: Optional[str] = None) -> Dict:
     """
@@ -31,77 +44,74 @@ def record_weekly_metrics(week_label: Optional[str] = None) -> Dict:
     """
     sys.path.insert(0, '/root/skills/btc-gate-intraday-strategy/scripts')
     from edge_score import compute_edge_score
+    from weekly_scope import (iso_week_window, trusted_records, all_trusted,
+                              summarize, week_label_for, PROD_JOURNAL)
 
+    lo, hi, now = iso_week_window()
     if week_label is None:
-        week_label = datetime.now(TZ).strftime('%Y-W%V')  # 例 2026-W42
+        week_label = week_label_for(hi)          # 例 2026-W47（ISO 周，不是 %V 的周数混算）
 
-    # 读生产 journal
-    journal_file = Path('/root/data/journal.jsonl')
-    trades = []
-    if journal_file.exists():
-        for line in journal_file.read_text().strip().split('\n'):
-            if not line.strip(): continue
-            try: trades.append(json.loads(line))
-            except: pass
+    # ── 本周（ISO 周窗口，按真实出场日归属） ──
+    week_trades = trusted_records(PROD_JOURNAL, window=(lo, hi))
+    ws = summarize(week_trades)
 
-    # 算 5 objective
-    # ★ 2026-10-26 改：原来 settled 是混代全量（旧代 33 笔 -95.59U 混在里面），
-    #   净利/盈亏比/胜率/回撤四个指标全被旧代拖歪。改成**只算当前代**。
-    from era_split import split_by_era
-    _groups = split_by_era(trades)
-    settled = _groups.get('current_15m') or []
-    wins = [t for t in settled if (t.get('net_usd') or 0) > 0]
-    losses = [t for t in settled if (t.get('net_usd') or 0) < 0]
+    # ── 当前代累计（备查，不参与主分数） ──
+    cum_trades = all_trusted(PROD_JOURNAL)
+    cs = summarize(cum_trades)
 
-    obj_net_profit = sum((t.get('net_usd') or 0) for t in settled)
-    gross_profit = sum(t.get('net_usd', 0) for t in wins)
-    gross_loss = -sum(t.get('net_usd', 0) for t in losses)
-    obj_pf = (gross_profit / gross_loss) if gross_loss > 0 else (999.0 if gross_profit > 0 else 0)
-    obj_wr = (len(wins) / len(settled) * 100) if settled else 0
+    # ── 全部历史累计（跟 dashboard 的「总计」卡同口径，避免同屏两个总数） ──
+    hist_trades = trusted_records(PROD_JOURNAL, window=None, current_era_only=False)
+    hs = summarize(hist_trades)
 
-    # Max drawdown
-    sorted_settled = sorted(settled, key=lambda x: x.get('ts', 0))
-    equity = peak = max_dd = 0.0
-    for t in sorted_settled:
-        equity += t.get('net_usd', 0)
-        if equity > peak: peak = equity
-        dd = peak - equity
-        if dd > max_dd: max_dd = dd
-    obj_dd_pct = (max_dd / peak * 100) if peak > 0 else 0
+    # ── 5 objective（本周口径） ──
+    obj_net_profit = ws['net_usd']
+    obj_pf = ws['profit_factor'] if ws['profit_factor'] is not None else (
+        999.0 if ws['net_usd'] > 0 else 0.0)
+    obj_wr = ws['win_rate_pct'] if ws['win_rate_pct'] is not None else 0.0
+    obj_dd_pct = 0.0
 
-    # Edge Score
-    # ★ 2026-10-26 改：Edge Score 原来算的是**混代**全量（81 笔里含旧代 33 笔
-    #   -95.59U），分数被旧代拖低，看不出当前代真实健康度。
-    #   现在**只算当前代**（15m 形态信号）—— 这是唯一在跑的策略参数。
-    #   旧代历史单独存在 metrics['legacy'] 里备查，不参与主分数。
-    from era_split import split_by_era
-    _groups = split_by_era(trades)
-    _current = _groups.get('current_15m') or []
-    es = compute_edge_score(_current)
+    # ── Edge Score（同一批本周记录 → 不再出现两个胜率并存） ──
+    es = compute_edge_score(week_trades)
     es_total = es.total if es else None
     es_components = es.components if es else {}
 
-    # 分代明细（给 dashboard 展示用）
+    # ── 分代明细（给 dashboard 展示用） ──
     from era_split import era_summary
-    _era_rows = era_summary(trades)
+    _era_rows = era_summary(cum_trades)
 
     metrics = {
         'week_label': week_label,
-        'ts': int(datetime.now(TZ).timestamp()),
-        'ts_str': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'),
+        'ts': int(now.timestamp()),
+        'ts_str': now.strftime('%Y-%m-%d %H:%M:%S'),
+        'scope': 'week_iso',          # ★ 标记口径，历史行没有这个 key
+        'window_start': lo,
+        'window_end': hi,
 
-        # 5 objective（当前代口径）
+        # 5 objective（★ 本周口径）
         'obj_net_profit': round(obj_net_profit, 2),
         'obj_profit_factor': round(obj_pf, 2),
         'obj_win_rate': round(obj_wr, 1),
         'obj_max_drawdown_pct': round(obj_dd_pct, 1),
-        'obj_trade_count': len(settled),
+        'obj_trade_count': ws['n'],
+        'obj_max_drawdown_usd': ws['max_drawdown_usd'],
+        'obj_avg_win': ws['avg_win'],
+        'obj_avg_loss': ws['avg_loss'],
+        'obj_breakeven_win_rate_pct': ws['breakeven_win_rate_pct'],
 
-        # Edge Score（当前代口径）
+        # 当前代累计（备查）
+        'cum_net_profit': cs['net_usd'],
+        'cum_win_rate': cs['win_rate_pct'],
+        'cum_trade_count': cs['n'],
+        # 全部历史累计（跟 dashboard「总计」同口径）
+        'hist_net_profit': hs['net_usd'],
+        'hist_win_rate': hs['win_rate_pct'],
+        'hist_trade_count': hs['n'],
+
+        # Edge Score（本周同一批记录）
         'edge_score_total': round(es_total, 2) if es_total is not None else None,
         'edge_score_components': es_components,
         'edge_score_n': es.n_trades if es else 0,
-        'edge_score_scope': 'current_15m',
+        'edge_score_scope': 'week_iso',
 
         # ★ 分代明细：旧代不再污染主数字，但保留可见
         'era_breakdown': _era_rows,
@@ -111,9 +121,22 @@ def record_weekly_metrics(week_label: Optional[str] = None) -> Dict:
                           if r['era'] == 'legacy_1h_main'), 0),
     }
 
-    # 写到文件
+    # 写到文件（★ 幂等：同一周的 week_iso 行只留一条 —— 重跑 cron 不追加重复行）
     TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(TRACKER_FILE, 'a', encoding='utf-8') as f:
+    _existing: List[Dict] = []
+    if TRACKER_FILE.exists():
+        for _line in TRACKER_FILE.read_text(encoding='utf-8').splitlines():
+            if not _line.strip():
+                continue
+            try:
+                _existing.append(json.loads(_line))
+            except Exception:
+                pass
+    _kept = [m for m in _existing
+             if not (m.get('scope') == 'week_iso' and m.get('week_label') == week_label)]
+    with open(TRACKER_FILE, 'w', encoding='utf-8') as f:
+        for m in _kept:
+            f.write(json.dumps(m, ensure_ascii=False) + '\n')
         f.write(json.dumps(metrics, ensure_ascii=False) + '\n')
 
     return metrics
@@ -136,22 +159,35 @@ def format_trend_report(history: List[Dict]) -> str:
     if not history:
         return "无历史数据"
 
-    lines = ["📈 *5 Objective + Edge Score 趋势*", ""]
+    # ★ 2026-11-29：表头全中文（用户可见位置不出现 PF/WR/DD/ES 英文缩写）。
+    #   中文是全角字符，Telegram 等宽字体里占 2 格 → 列宽按「显示宽度」算，
+    #   否则表头和数据行会错位（用 len() 对齐会把中文算成 1 格）。
+    lines = ["📈 *五维指标 + 边缘分趋势*", ""]
 
-    # 表头
-    lines.append(f"{'Week':<12} {'PnL':>8} {'PF':>6} {'WR%':>6} {'DD%':>6} {'N':>4} {'ES':>6}")
-    lines.append("─" * 56)
+    def _w(s: str) -> int:
+        """显示宽度：全角/中文算 2 格，其余算 1 格。"""
+        import unicodedata
+        return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
+
+    def _pad(s: str, width: int, right: bool = False) -> str:
+        gap = max(0, width - _w(s))
+        return (" " * gap + s) if right else (s + " " * gap)
+
+    _cols = [("周次", 12, False), ("净盈亏", 9, True), ("盈亏比", 7, True),
+             ("胜率", 7, True), ("回撤(U)", 9, True), ("笔数", 5, True), ("边缘分", 7, True)]
+    lines.append(" ".join(_pad(h, w, r) for h, w, r in _cols))
+    lines.append("─" * 62)
 
     for m in history[-8:]:  # 最近 8 周
-        lines.append(
-            f"{m.get('week_label', '?'):<12} "
-            f"{m.get('obj_net_profit', 0):>+7.1f}U "
-            f"{m.get('obj_profit_factor', 0):>6.2f} "
-            f"{m.get('obj_win_rate', 0):>5.1f}% "
-            f"{m.get('obj_max_drawdown_pct', 0):>5.1f}% "
-            f"{m.get('obj_trade_count', 0):>4d} "
-            f"{m.get('edge_score_total', 0) or 0:>5.1f}"
-        )
+        lines.append(" ".join([
+            _pad(str(m.get('week_label', '?')), 12),
+            _pad(f"{m.get('obj_net_profit', 0):+.1f}U", 9, True),
+            _pad(f"{m.get('obj_profit_factor', 0):.2f}", 7, True),
+            _pad(f"{m.get('obj_win_rate', 0):.1f}%", 7, True),
+            _pad(f"{m.get('obj_max_drawdown_usd', 0):.1f}U", 9, True),
+            _pad(f"{m.get('obj_trade_count', 0)}", 5, True),
+            _pad(f"{m.get('edge_score_total', 0) or 0:.1f}", 7, True),
+        ]))
 
     # 趋势判断
     if len(history) >= 2:
@@ -160,16 +196,16 @@ def format_trend_report(history: List[Dict]) -> str:
         es_delta = (last.get('edge_score_total') or 0) - (prev.get('edge_score_total') or 0)
         pnl_delta = last.get('obj_net_profit', 0) - prev.get('obj_net_profit', 0)
         lines.append("")
-        lines.append(f"周环比: ES {'+' if es_delta>=0 else ''}{es_delta:.2f}  PnL {'+' if pnl_delta>=0 else ''}{pnl_delta:.2f}U")
+        lines.append(f"周环比: 边缘分 {'+' if es_delta>=0 else ''}{es_delta:.2f}  净盈亏 {'+' if pnl_delta>=0 else ''}{pnl_delta:.2f}U")
 
         if es_delta > 5:
-            lines.append("✅ Edge Score 提升明显（改造有效）")
+            lines.append("✅ 边缘分提升明显（改造有效）")
         elif es_delta > 0:
-            lines.append("→ Edge Score 微升（继续观察）")
+            lines.append("→ 边缘分微升（继续观察）")
         elif es_delta == 0:
-            lines.append("→ Edge Score 持平")
+            lines.append("→ 边缘分持平")
         else:
-            lines.append("⚠️ Edge Score 下降（需要分析原因）")
+            lines.append("⚠️ 边缘分下降（需要分析原因）")
 
     return '\n'.join(lines)
 
