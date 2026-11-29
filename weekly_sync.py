@@ -58,6 +58,54 @@ except Exception as _e:      # pragma: no cover
     print(f"⚠ telegram.py 不可用（{_e}），退回环境变量")
 
 
+def _sent_marker_path() -> Path:
+    """周报发送标记文件（跨进程持久化）。"""
+    return Path('/root/data/weekly_report_sent.json')
+
+
+def _already_sent(week_label: str) -> bool:
+    """本 ISO 周是否已经发过周报（**跨进程**判重）。
+
+    ★ 为什么需要这层（2026-11-29 修）：
+      `telegram.push_once` 的幂等表 `_IDEMPOTENT_SEEN` 是**模块级 dict**，
+      只在**当前进程内**有效 —— 每次 `python3 weekly_sync.py` 都是新进程，
+      幂等表是空的 → 同一天重跑 cron 会**重复推送**周报。
+      「幂等 key = ISO 周标签 → 重跑不刷屏」这句注释当时是假的。
+      修法：发送成功后把 week_label 写进标记文件，重跑时先查文件。
+    """
+    try:
+        p = _sent_marker_path()
+        if not p.exists():
+            return False
+        data = json.loads(p.read_text(encoding='utf-8'))
+        return bool(data.get(week_label))
+    except Exception:
+        return False
+
+
+def _mark_sent(week_label: str) -> None:
+    """记录本周周报已发送（原子写）。"""
+    try:
+        p = _sent_marker_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding='utf-8'))
+            except Exception:
+                data = {}
+        data[week_label] = datetime.now(TZ).isoformat()
+        # 只保留最近 12 周，避免文件无限增长
+        if len(data) > 12:
+            keep = sorted(data.items())[-12:]
+            data = dict(keep)
+        tmp = p.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+        tmp.replace(p)
+    except Exception as e:
+        print(f"⚠ 写发送标记失败（不影响本次发送）: {e}")
+
+
 def send_telegram(message: str, week_label: str = ''):
     """发送 Telegram 消息。
 
@@ -65,11 +113,18 @@ def send_telegram(message: str, week_label: str = ''):
       · 自动读 secrets 里的 token/chat_id（不再依赖不存在的环境变量）
       · 自带 dry-run 闸门（BTCTG_DRYRUN=1 → 不真发，测试安全）
       · 自带审计留痕（/root/data/tg_audit.log）
-      · 自带限流 + 幂等去重（push_once 用 week_label 做 key → 重跑 cron 不刷屏）
+      · 自带限流 + 幂等去重（push_once 用 week_label 做 key）
+    ★ 2026-11-29：加**跨进程**判重（见 _already_sent）——
+      push_once 的幂等表是进程内 dict，重跑 cron 会重复推送。
     """
     if not TELEGRAM_BOT_TOKEN:
         print(f"⚠ Telegram token 不可用，跳过通知")
         print(f"消息内容:\n{message}")
+        return False
+
+    # 跨进程判重：本周已发过就不再发（dry-run 不写标记）
+    if _already_sent(week_label):
+        print(f"✗ 本周（{week_label}）周报已发送过，跳过重复推送")
         return False
 
     import urllib.request
@@ -82,6 +137,8 @@ def send_telegram(message: str, week_label: str = ''):
             from telegram import push_once
             ok = push_once(key, _markdown_to_html(message))
             print(f"{'✓' if ok else '✗'} Telegram 通知{'已发送' if ok else '未发送（去重/限流/dry-run）'}")
+            if ok:
+                _mark_sent(week_label)
             return bool(ok)
         except Exception as e:
             print(f"⚠ canonical 发送失败（{e}），退回直连")
@@ -103,6 +160,7 @@ def send_telegram(message: str, week_label: str = ''):
         result = json.loads(resp.read())
         if result.get('ok'):
             print(f"✓ Telegram 通知已发送")
+            _mark_sent(week_label)
             return True
         print(f"✗ Telegram 发送失败: {result}")
     except Exception as e:

@@ -7,6 +7,7 @@ test_weekly_diagnostics.py —— 周报诊断与数据驱动建议的回归测�
     cd /root/skills/btc-gate-intraday-strategy/scripts
     python3 -m unittest tests.test_weekly_diagnostics -v
 """
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -272,6 +273,66 @@ class TestDualSampleConsistency(unittest.TestCase):
         after = (PROD_JOURNAL.stat().st_mtime, PROD_JOURNAL.stat().st_size,
                  hashlib.sha256(PROD_JOURNAL.read_bytes()).hexdigest())
         self.assertEqual(before, after, "生成建议时改动了生产账本")
+
+
+class TestWeeklyReportDedup(unittest.TestCase):
+    """周报跨进程判重：重跑 cron 不得重复推送。
+
+    背景：`telegram.push_once` 的幂等表 `_IDEMPOTENT_SEEN` 是**进程内 dict**，
+    每次 `python3 weekly_sync.py` 都是新进程 → 幂等表是空的 →
+    同一天重跑 cron 会重复推送周报（"幂等 key = ISO 周标签 → 重跑不刷屏"
+    这句注释当时是假的）。
+    修法：发送成功后写 /root/data/weekly_report_sent.json 标记。
+    """
+
+    def test_marker_roundtrip(self):
+        import weekly_sync
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "marker.json"
+            orig = weekly_sync._sent_marker_path
+            weekly_sync._sent_marker_path = lambda: p
+            try:
+                self.assertFalse(weekly_sync._already_sent("2026-W99"))
+                weekly_sync._mark_sent("2026-W99")
+                self.assertTrue(weekly_sync._already_sent("2026-W99"))
+                self.assertFalse(weekly_sync._already_sent("2026-W98"))
+            finally:
+                weekly_sync._sent_marker_path = orig
+
+    def test_corrupt_marker_does_not_crash(self):
+        """标记文件损坏 → 当作「没发过」，不能抛异常挡住周报发送。"""
+        import weekly_sync
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "marker.json"
+            p.write_text("{{{ not json", encoding="utf-8")
+            orig = weekly_sync._sent_marker_path
+            weekly_sync._sent_marker_path = lambda: p
+            try:
+                self.assertFalse(weekly_sync._already_sent("2026-W99"))
+            finally:
+                weekly_sync._sent_marker_path = orig
+
+    def test_dryrun_does_not_write_marker(self):
+        """dry-run 不许写标记（否则测试会把真周标成已发）。"""
+        import weekly_sync
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "marker.json"
+            orig_path = weekly_sync._sent_marker_path
+            weekly_sync._sent_marker_path = lambda: p
+            try:
+                os.environ["BTCTG_DRYRUN"] = "1"
+                weekly_sync.send_telegram("测试", week_label="2026-W97")
+                self.assertFalse(p.exists(),
+                                 "dry-run 写了发送标记 = 之后真周会被误跳过")
+            finally:
+                weekly_sync._sent_marker_path = orig_path
+                os.environ.pop("BTCTG_DRYRUN", None)
 
 
 if __name__ == "__main__":
