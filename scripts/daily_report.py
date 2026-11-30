@@ -40,7 +40,9 @@ def fetch_window(date_str: str) -> tuple[list, list, int, int]:
     # date_str 形如 "2026-10-09"
     y, m, d = map(int, date_str.split('-'))
     start = int(datetime(y, m, d, 0, 0, tzinfo=CST).timestamp())
-    end = int(datetime(y, m, d + 1, 0, 0, tzinfo=CST).timestamp())  # 次日 0 点
+    # ★ 2026-12-01 修：月末溢出（d+1=31/32 会 ValueError: day is out of range for month）
+    #   用 timedelta 加一天，跨月/跨年自动处理。
+    end = int((datetime(y, m, d, 0, 0, tzinfo=CST) + timedelta(days=1)).timestamp())  # 次日 0 点
     rows_15m = fetch_ohlcv('BTC_USDT', '15m', total=200, end_ts=end)
     rows_30m = fetch_ohlcv('BTC_USDT', '30m', total=100, end_ts=end)
     return rows_15m, rows_30m, start, end
