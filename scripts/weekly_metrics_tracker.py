@@ -196,10 +196,18 @@ def format_trend_report(history: List[Dict]) -> str:
         es_delta = (last.get('edge_score_total') or 0) - (prev.get('edge_score_total') or 0)
         pnl_delta = last.get('obj_net_profit', 0) - prev.get('obj_net_profit', 0)
         lines.append("")
-        lines.append(f"周环比: 边缘分 {'+' if es_delta>=0 else ''}{es_delta:.2f}  净盈亏 {'+' if pnl_delta>=0 else ''}{pnl_delta:.2f}U")
+        lines.append(f"周环比: 边缘分 {es_delta:+.2f}  净盈亏 {pnl_delta:+.2f}U")
 
+        # ★ 2026-12-13 修：删掉「（改造有效）」这个**因果断言**。
+        #   原逻辑只看 es_delta > 5 就写「改造有效」—— 但边缘分是**行情/样本的结果**，
+        #   不是代码改动的函数。12-13 实测：W49→W50 边缘分 13.0 → 39.9（Δ+26.83），
+        #   期间**零代码改动**（git log 12-06..12-13 无 commit、无未提交改动、
+        #   scripts/ web/ 无 mtime 变化、systemd unit 无变化）。
+        #   ⇒ 报告写「改造有效」= 把市场波动说成改造的功劳，方向性误导。
+        #   ★ 通则：**没有可归因的改动，就不要写「改造有效」**。
+        #     趋势只报「数字变了」，归因交给人 —— 或交给显式的改动记录。
         if es_delta > 5:
-            lines.append("✅ 边缘分提升明显（改造有效）")
+            lines.append("✅ 边缘分提升明显（本周无代码改动 → 归因待查，不等于改造有效）")
         elif es_delta > 0:
             lines.append("→ 边缘分微升（继续观察）")
         elif es_delta == 0:

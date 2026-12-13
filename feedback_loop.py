@@ -212,12 +212,39 @@ def analyze_production():
         _gn = len(_guard)
         _gwin = sum(1 for t in _guard if (t.get('net_usd_fill_basis') if t.get('net_usd_fill_basis') is not None else t.get('net_usd') or 0) > 0)
         _gnet = sum((t.get('net_usd_fill_basis') if t.get('net_usd_fill_basis') is not None else t.get('net_usd') or 0) for t in _guard)
+        # ★ 2026-12-13 修：删掉写死的「（当前占本周亏损大头）」。
+        #   那句话是**硬编码断言**，跟本周数据无关 —— 12-13 实测 guard 只占本周亏损
+        #   14.8%（-23.04U），真正的亏损大头是 SL_STOPPED（-113.54U，占 72.7%）。
+        #   报告把 guard 说成大头 = 方向指错，会误导 liusir 往错的方向改。
+        #   ★ display-integrity 硬规则：影响面必须**当场从本周数据算**，不能写死。
+        #     （同一条规则：TG 卡上的每个数字要么当场算出来，要么就别印。）
+        _loss_trades = [t for t in trades if (t.get('net_usd_fill_basis')
+                                              if t.get('net_usd_fill_basis') is not None
+                                              else t.get('net_usd') or 0) < 0]
+        _loss_total = sum((t.get('net_usd_fill_basis')
+                           if t.get('net_usd_fill_basis') is not None
+                           else t.get('net_usd') or 0) for t in _loss_trades)
+        if _loss_total < 0:
+            _gshare = abs(_gnet / _loss_total * 100)
+            _impact = f'净盈亏↑ + 胜率↑（本周占亏损 {_gshare:.0f}%）'
+        else:
+            _impact = '净盈亏↑ + 胜率↑（本周无亏损单，无占比）'
         issues.append({
             'type': 'guard 路径必亏',
-            'detail': f'guard 主动防御 { _gn } 笔，胜 {_gwin} 笔，合计 {_gnet:+.2f}U'
+            'detail': f'guard 主动防御 { _gn } 笔，胜 {_gwin } 笔，合计 {_gnet:+.2f}U'
                       f'（guard 触发时价格已在成本下方，代码却推保本 → 下一 tick 被打掉）',
-            'suggestion': 'guard 分流：触发时不推保本，剩余仓位按原 SL 兜底（需 liusir 拍板方向）',
-            'objective_impact': '净盈亏↑ + 胜率↑（当前占本周亏损大头）',
+            # ★ 2026-12-13 修：原写「guard 分流：触发时不推保本，剩余仓位按原 SL 兜底」，
+            #   这条方向**已被 standing reference 判定为方向相反、不可信**
+            #   （btc-position-ops/references/2026-11-16-guard-path-always-loses.md：
+            #    生产 Δ+336U / 训练 Δ-48U，两环境方向相反 → 按矛盾纪律标「等真实数据」）。
+            #   12-13 用 1m K 重放 3 笔可判定样本复核「保留原 SL」修法：Δ -0.40 / -15.88 / -10.78U，
+            #   **三笔全更差**（原 SL 稍后照样被打，且价格更低）。
+            #   → 报告不能把「不推保本」写成待采纳建议，只能报机制事实 + 等拍板。
+            'suggestion': ('guard 触发单已进负面清单（进场质量信号）；'
+                           '修法方向未定 —— 「不推保本」的两环境反事实方向相反，按纪律标「等真实数据」'
+                           '（详见 btc-position-ops/references/2026-11-16-guard-path-always-loses.md），'
+                           '等 liusir 拍板再动'),
+            'objective_impact': _impact,
         })
 
     # 问题7: 样本量 < 5（Edge Score 不出分）

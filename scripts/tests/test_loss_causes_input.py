@@ -77,8 +77,23 @@ class TestProdLossCausesInput(unittest.TestCase):
         self.assertIn("prod", data)
         self.assertIn("train", data)
         self.assertTrue(data["priority_levers"], "应产出优化杠杆优先级")
-        # 生产样本量应显著大于训练（这正是要接生产原因的理由）
-        self.assertGreater(data["prod"]["n_losses"], data["train"]["n_losses"])
+        # ★ 2026-12-13 修：原来断言「生产亏损笔数 > 训练亏损笔数」。
+        #   那是个**会随时间失效的样本量代理**，不是设计不变量：
+        #   写这行时（11-03）训练账本只有 4 笔亏损、生产 27 笔；到 12-13 训练
+        #   已累积 117 笔亏损 > 生产 99 笔 → 断言翻车，但**代码没坏**。
+        #   真正要锁的不变量是「**归因优先级来自生产、训练只做同源验证**」：
+        #     · priority_levers 的 cause 集合必须 == 生产 levers 的 cause 集合
+        #     · 每条 priority lever 必须带 train_same_cause（训练侧同错因笔数）
+        #   这两条才是「接生产亏损原因」的设计意图，跟两边的绝对笔数无关。
+        prod_causes = {lv["cause"] for lv in data["prod"].get("levers", [])}
+        prio_causes = {lv["cause"] for lv in data["priority_levers"]}
+        self.assertEqual(prod_causes, prio_causes,
+                         "归因优先级必须来自生产亏损原因（cause 集合应一致）")
+        self.assertTrue(all("train_same_cause" in lv for lv in data["priority_levers"]),
+                        "每条生产杠杆都要带训练侧同错因笔数")
+        # 两边都得有样本（否则「用生产原因」无从谈起）
+        self.assertGreater(data["prod"]["n_losses"], 0, "生产亏损样本不能为空")
+        self.assertGreater(data["train"]["n_losses"], 0, "训练亏损样本不能为空")
         # 样本不足必须显式警告
         self.assertIn("样本", data["sample_warning"])
 

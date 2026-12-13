@@ -244,11 +244,19 @@ def generate_weekly_report(analysis, recommendations, sync_result):
         _trades = trusted_records(PROD_JOURNAL, window=(lo, hi))
         _es = compute_edge_score(_trades)
         if _es:
+            # ★ 2026-12-13 修：回撤印 U 而不是百分比。
+            #   原印 `_es.raw['max_drawdown_pct']*100` = 100.0% —— 那是**打分用的**
+            #   百分比（分母=max(peak, max_dd)，封顶 100%），不是「账户亏了 100%」。
+            #   12-13 实测：peak=34.52U / max_dd=75.38U → pct=min(75.38/75.38,1)=100%。
+            #   于是同一张周报里出现两个回撤：五维区写「75.38U」，边缘分区写「100.0%」——
+            #   违反「同屏两个数先查口径」纪律，且「100%」会被读成「亏光了」。
+            #   edge_score.py 自己的注释就写了：「人类可读的回撤绝对值看 max_drawdown_usd（U），
+            #   百分比只用于打分」。这里跟它对齐。
             report += f"""
 *边缘分 v2（本周）:*
 • 总分: *{_es.total:.2f}* / 100 (样本 {_es.n_trades})
 • 胜率: {_es.raw['win_rate']*100:.1f}%  盈亏比: {_es.raw['profit_factor']:.2f}  赢/亏: {_es.raw['avg_win_loss']:.2f}:1
-• 回撤: {_es.raw['max_drawdown_pct']*100:.1f}%  修复: {_es.raw['recovery_factor']:.2f}  一致性: {_es.raw['consistency_pct']*100:.1f}%
+• 回撤: {_es.raw['max_drawdown_usd']:.2f}U（周内）  修复: {_es.raw['recovery_factor']:.2f}  一致性: {_es.raw['consistency_pct']*100:.1f}%
 """
     except Exception:
         pass
