@@ -35,8 +35,16 @@ REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ---------- 数据拉取 ----------
-def fetch_window(date_str: str) -> tuple[list, list, int, int]:
-    """拉取指定日期的 15m 和 30m K 线. 返回 (rows_15m, rows_30m, start_ts, end_ts)"""
+def fetch_window(date_str: str) -> tuple[list, list, list, int, int]:
+    """拉取指定日期的 15m / 30m / 1m K 线.
+
+    返回 (rows_15m, rows_30m, rows_1m, start_ts, end_ts)
+
+    ★ 2026-12-16 加 1m：**老师 TP 对照必须用 1m 严格重放**。
+      15m 粒度根本分不清「成交前的影线」和「成交后的价格」——
+      实测 12-15 那笔 07:16 成交的单，15m bar 的 high=45750 全部来自成交**之前**的
+      影线（1m 明细显示成交后最高只到 45464.2），用它算 TP1 会凭空造出腿。
+    """
     # date_str 形如 "2026-10-09"
     y, m, d = map(int, date_str.split('-'))
     start = int(datetime(y, m, d, 0, 0, tzinfo=CST).timestamp())
@@ -45,7 +53,9 @@ def fetch_window(date_str: str) -> tuple[list, list, int, int]:
     end = int((datetime(y, m, d, 0, 0, tzinfo=CST) + timedelta(days=1)).timestamp())  # 次日 0 点
     rows_15m = fetch_ohlcv('BTC_USDT', '15m', total=200, end_ts=end)
     rows_30m = fetch_ohlcv('BTC_USDT', '30m', total=100, end_ts=end)
-    return rows_15m, rows_30m, start, end
+    # 1m 要多拉一天：跨日单（信号在 D，出场在 D+1）也要能覆盖到出场时刻
+    rows_1m = fetch_ohlcv('BTC_USDT', '1m', total=8000, end_ts=end + 86400)
+    return rows_15m, rows_30m, rows_1m, start, end
 
 
 def filter_window(rows: list, start: int, end: int) -> list:
@@ -208,12 +218,20 @@ def scan_all_patterns_7kinds(rows_15m: list, start: int, end: int,
                 break
             f = rows_15m[i + j]
             future_closes.append(float(f[4]))
-            move_up = float(f[2]) - c   # future high - 当前 close
-            move_dn = c - float(f[3])   # 当前 close - future low
+            move_up = float(f[2]) - c   # future high - 当前 close (影线口径, 仅留档)
+            move_dn = c - float(f[3])   # 当前 close - future low (影线口径, 仅留档)
             future_max_above = max(future_max_above, move_up)
             future_max_below = max(future_max_below, move_dn)
         if not future_closes:
             continue  # 没有后根数据，跳过
+        # ★ 2026-12-16 修 **反转成功率口径自相矛盾**（12-09 finding ② / 12-15 finding 均记为「仍未修」）：
+        #   旧口径用**影线**（future high/low）判成功，但卡片同一行展示的是**收盘价**涨跌幅
+        #   → 一笔锤子标「✅反转成功」而它自己那行的「后4根」最后一条是 -0.29%（一路下跌）。
+        #   实测 12-15：卡片写锤子 1/2 = 50%，收盘口径实为 0/2 = 0%。
+        #   修法：成功判定改**收盘口径**（与展示的箭头同源），影线口径保留在 JSON 里留档。
+        _last_close = future_closes[-1]
+        close_move_up = _last_close - c      # 收盘口径上行点数
+        close_move_dn = c - _last_close      # 收盘口径下行点数
         # 算 hour bucket
         hour_local = (datetime.fromtimestamp(ts_s, CST).hour)
         for h_lo, h_hi, tag in hour_buckets:
@@ -230,14 +248,14 @@ def scan_all_patterns_7kinds(rows_15m: list, start: int, end: int,
             entry = out["by_kind"][name_zh]
             entry["count"] += 1
             out["by_hour"][hour_tag][name_zh] += 1
-            # 算反转成功
+            # 算反转成功（★ 2026-12-16：收盘口径，与卡片展示的箭头同源）
             if bias == "long":
                 entry["long_total"] += 1
-                if future_max_above >= abs_move_pts:
+                if close_move_up >= abs_move_pts:
                     entry["long_success"] += 1
             elif bias == "short":
                 entry["short_total"] += 1
-                if future_max_below >= abs_move_pts:
+                if close_move_dn >= abs_move_pts:
                     entry["short_success"] += 1
             matched_examples.append({
                 "ts": ts_s,
@@ -245,8 +263,13 @@ def scan_all_patterns_7kinds(rows_15m: list, start: int, end: int,
                 "kind": name_zh,
                 "bias": bias,
                 "strength": strength,
-                "success_long": future_max_above >= abs_move_pts,
-                "success_short": future_max_below >= abs_move_pts,
+                "success_long": close_move_up >= abs_move_pts,
+                "success_short": close_move_dn >= abs_move_pts,
+                # 影线口径留档（旧口径，勿用于展示）
+                "success_long_wick": future_max_above >= abs_move_pts,
+                "success_short_wick": future_max_below >= abs_move_pts,
+                "close_move_up_pts": round(close_move_up, 1),
+                "close_move_dn_pts": round(close_move_dn, 1),
                 "move_up_pts": round(future_max_above, 1),
                 "move_dn_pts": round(future_max_below, 1),
                 "future_high_pcts": [round((cl - c) / c * 100, 2) for cl in future_closes],
@@ -279,26 +302,107 @@ def load_journal_window(start: int, end: int) -> list[dict]:
 
 
 # ---------- 老师策略 TP 对照 (非生产, 只算不算) ----------
-def simulate_teacher_TP(journal_entries: list, rows_15m: list, start_ts: int, end_ts: int) -> dict:
+def _teacher_tp_replay(e: dict, rows: list, step: int, anchor_ts: int, bound_ts: int,
+                        cost_px: float, is_long: bool, exit_px, FEE: float = 4.85) -> dict:
+    """在 [anchor_ts, bound_ts] 窗口内按老师 TP 体系重放一笔。
+
+    ★ 2026-12-16 重写（修 12-09 / 12-10 / 12-15 三份 findings 记的三个独立缺陷）：
+
+    ① **扫描上界 = 仓位真实出场时刻**（旧代码用当日 24 点）
+       → 旧代码把「仓位已经平掉之后的价格」记成 TP1 腿。
+       实测 12-15 的 `1797290106-long`：真实出场 07:18:09，卡片记的 TP1 腿
+       成交价 45719.9 来自 **07:30 那根 15m bar**（出场 12 分钟之后），
+       凭空多记 +11.11U → 整张卡的「老师优于 v4.2 +15.64U」全是这一条假腿撑起来的。
+       （严格 1m 重放：该笔 TP1 目标 45702.5 在成交后到出场前从未触达，差 238.3 点）
+
+    ② **起点锚定真实成交时刻 fill_ts**，且「整根 bar 都在成交之前」才跳过
+       （旧代码拿信号 ts 去比 bar 起点 → 成交那根 bar 被误跳/误取）
+
+    ③ **TP1 未触时重新计算**老师侧结果（满仓按真实出场价计），
+       不再复制 v4.2 净值（旧代码 `teacher_total += v42_net` = 抄答案）
+       —— 这是 12-09 findings 的第 ③ 条。
+
+    ④ **15m 粒度分不清「成交前的影线」和「成交后的价格」** → 优先用 1m 严格重放；
+       只有拿不到 1m 才退回 15m，并在 breakdown 里标注口径（caliber）。
+
+    返回 teacher_net=None 表示「缺出场价，无法重算」→ 调用方显式标记，不静默抄答案。
+    """
+    sign = 1.0 if is_long else -1.0
+    tp1_target = cost_px * (1.006 if is_long else 0.994)
+    full = _cbv.canonical_contracts(cost_px)
+    half = full / 2
+    _tp1_touch = (lambda r: r[2] >= tp1_target) if is_long else (lambda r: r[3] <= tp1_target)
+    _be_touch = (lambda r: r[3] <= cost_px) if is_long else (lambda r: r[2] >= cost_px)
+    _tp1_px_of = (lambda r: r[2]) if is_long else (lambda r: r[3])
+
+    tp1_hit = False; tp1_px = None; tp1_ts = None
+    be_ts = None; last_close = None
+    for r in rows:
+        if r[0] + step <= anchor_ts:
+            continue            # 整根 bar 都在成交之前 → 跳过
+        if r[0] > bound_ts:
+            break               # 出场之后 → 停止（★ 核心修复 ①）
+        last_close = r[4]
+        if not tp1_hit:
+            if _tp1_touch(r):
+                tp1_hit = True; tp1_px = _tp1_px_of(r); tp1_ts = r[0]
+            continue
+        # TP1 已触 → 剩余段找「回本」
+        if _be_touch(r):
+            be_ts = r[0]
+            break
+
+    if tp1_hit:
+        tp1_pnl = half * 0.0001 * (tp1_px - cost_px) * sign
+        if be_ts is not None:
+            remain_pnl = 0.0; remain_desc = '保本'
+        elif exit_px is not None:
+            remain_pnl = half * 0.0001 * (exit_px - cost_px) * sign; remain_desc = '出场价估'
+        elif last_close is not None:
+            remain_pnl = half * 0.0001 * (last_close - cost_px) * sign; remain_desc = '窗口末估'
+        else:
+            remain_pnl = 0.0; remain_desc = '无法估值'
+        teacher_net = tp1_pnl + remain_pnl - FEE
+    elif exit_px is not None:
+        # ★ 修复 ③：TP1 未触 → 老师体系不減半，满仓持有到真实出场时刻
+        gross = full * 0.0001 * (exit_px - cost_px) * sign
+        teacher_net = gross - FEE
+        remain_desc = '满仓出场'
+    else:
+        teacher_net = None      # 缺出场价 → 无法重算（调用方显式标记）
+        remain_desc = '无出场价'
+
+    return {
+        'teacher_net': teacher_net,
+        'tp1_hit': tp1_hit,
+        'tp1_px': tp1_px,
+        'tp1_ts': tp1_ts,
+        'remain_outcome': remain_desc,
+        'be_ts': be_ts,
+    }
+
+
+def simulate_teacher_TP(journal_entries: list, rows_15m: list, start_ts: int, end_ts: int,
+                        rows_1m: list = None) -> dict:
     """
     用老师 TP 体系重算 v4.2 同一批 entry 的 PnL:
-      - TP1 = entry + 0.6% (近似 594 点), 50% 减半
-      - 推保本: SL 移到 entry
-      - 剩余段: 不设 TP2, 看 8h 内是否回到 entry (打保本走)
+      - TP1 = 成本 × 1.006 (long) / × 0.994 (short), 50% 减半
+      - 推保本: SL 移到成本价
+      - 剩余段: 不设 TP2, 看 8h 内是否回到成本 (打保本走)
     假设: notional = 5000U, fee = 4.85U, leverage = 100x
-    返回: {entries_compared: int, v4_2_net_usd: float, teacher_TP_net_usd: float, diff: float, breakdown: [...]}
+
+    ★ 2026-12-16：重放窗口 = **仓位真实生命周期** [fill_ts, exit_ts]，
+      粒度优先 1m（rows_1m）。详见 _teacher_tp_replay 的注释。
     """
-    rows = [r for r in rows_15m if start_ts <= r[0] < end_ts]
-    if not rows:
-        return {'note': '无 K 线数据, 跳过对照'}
-    # ★ 2026-11-07：仓位张数不再在这里手算——改走 _cbv.canonical_contracts(cost_px)。
-    #   名义 = 5000U（含杠杆），**不要**再除一次 LEV（老代码就是这么错的：
-    #   仓位小 100 倍 → 老师 TP 盈亏被压扁 → 卡片结论方向反掉）。
     FEE = 4.85
     teacher_total = 0.0; v42_total = 0.0
     breakdown = []
     null_net = []        # ★ 2026-10-25: 已结算但 net_usd 缺失的单，单独暴露不静默计 0
     ghost_skipped = []   # ★ 2026-11-06: 幽灵成交（从未发生），不参与对照
+    caliber_used = set()  # 实际用到的粒度
+    n_no_exit_px = 0      # 缺出场价 → 无法重算（不抄答案，显式计数）
+    excluded = []        # 无法配对对照的单（两侧都不进合计，单列不藏）
+
     for e in journal_entries:
         if e.get('status') != 'settled' or e.get('outcome') in (None, ''):
             # pending 跳, 等下期再比
@@ -341,8 +445,11 @@ def simulate_teacher_TP(journal_entries: list, rows_15m: list, start_ts: int, en
                 'exit_ts': e.get('exit_ts'),
             })
             continue          # 不计入 v4_2_total / teacher_total，单独列出
-        v42_total += v42_net
-        # 老师 TP: 找 entry 后最近一根 >= entry*1.006 的 15m (TP1)
+
+        # ★ 2026-12-16：v42_total 只在**配对成功**后累加（老师侧能重算的笔）。
+        #   配对口径：diff 比较的必须是**同一批单**，否则数字没有意义。
+        #   旧代码在这里先加 v42_total、老师侧 TP1 未触时又直接抄 v4.2 的净值，
+        #   等于「抄答案」——12-09 findings 第 ③ 条。
         # ★ 2026-11-07：TP1 目标价与保本止损都必须挂在**真实成本基准** cost_px 上，
         #   不是计划 entry——老师 TP 体系是「进场后 +0.6% 减半、剩余推保本」，
         #   进场价就是实际成交价。挂错基准 = 整条 TP 路径偏移。
@@ -350,11 +457,6 @@ def simulate_teacher_TP(journal_entries: list, rows_15m: list, start_ts: int, en
         #   原来不管多空都写 `cost_px * 1.006`（在成本价**上方**）。
         #   空单要跌 0.6% 才到 TP1 = `cost_px * 0.994`。
         #   写成 1.006 时空单的 TP1 永远不可能被触及（价格要涨 0.6% 才对空单有利）。
-        _side = e.get('side') or 'long'
-        _is_long = (_side == 'long')
-        tp1_target = cost_px * (1.006 if _is_long else 0.994)
-        sl = cost_px
-        # SL 段: 找 entry 后最低 <= entry 的 15m
         # ★ 2026-11-07 修 **仓位张数 100 倍错误**：
         #   老写法 `(NOTIONAL / LEV) / (entry * 0.0001) / 2` 把名义又除了一次杠杆。
         #   杠杆只决定保证金（50U），名义已经是 5000U——再除一次 = 仓位小 100 倍。
@@ -363,83 +465,79 @@ def simulate_teacher_TP(journal_entries: list, rows_15m: list, start_ts: int, en
         #   （昨天那笔显示老师 TP 差 1.40U，实际老师 TP 明显更好）。
         #   交叉验证：teacher_trades.jsonl 里老师真实单 size_contracts 与本口径一致
         #   （#18: 78000 → 641 张）。
-        half_contracts = _cbv.canonical_contracts(cost_px) / 2
-        tp1_hit = False; tp1_px = None; sl_hit = False; sl_px = None
-        tp1_reached_idx = None
-        # ★ 2026-11-07 修 **空单方向反了**（本函数此前只按多头写）：
-        #   原来对 short 也用 `r[2] >= tp1_target`（high 触达）判 TP1 命中、
-        #   用 `r[3] <= cost_px`（low 触达）判保本止损 —— **两个方向都反了**。
-        #   空单要跌才赚：TP1 应该是 low 触达，保本止损应该是 high 触达。
-        #   后果不是数字偏一点，是**结论方向反掉**：
-        #     实测 BTC_USDT-1792798212-short（v4.2 +37.13U 的赢家）：
-        #       持仓期 0 根 bar 出现 high>=cost*1.006（老代码永远判它 TP1 未中）
-        #       持仓期 20 根 bar 出现 low <=cost*0.994（真正的 TP1，老代码漏判）
-        #     → 这类单在日报「老师TP对照」里显示成「老师 TP 没优势」，
-        #       实际是方向 bug 制造的假象。
-        #   影响面：可信单里 32% 是空单（实测 15/47）——这部分对照结论全是错的。
-        _tp1_touch = (lambda r: r[2] >= tp1_target) if _is_long else (lambda r: r[3] <= tp1_target)
-        _be_touch = (lambda r: r[3] <= cost_px) if _is_long else (lambda r: r[2] >= cost_px)
-        _tp1_px_of = (lambda r: r[2]) if _is_long else (lambda r: r[3])
-        _pnl_sign = 1.0 if _is_long else -1.0
-        for i, r in enumerate(rows):
-            if r[0] < (e.get('ts') or 0): continue
-            if r[0] > end_ts: break
-            if not tp1_hit and _tp1_touch(r):
-                tp1_hit = True; tp1_px = _tp1_px_of(r)
-                tp1_reached_idx = i
-                # 立即推保本 (SL -> cost_px)
-                break
-            if _be_touch(r):
-                sl_hit = True; sl_px = (r[3] if _is_long else r[2])
-                break
-        # TP1 段 PnL
-        if tp1_hit:
-            # tp1_px 在 tp1_hit 为真时必有值；显式取局部变量让类型收敛
-            _tp1_px = tp1_px if tp1_px is not None else cost_px
-            tp1_pnl = half_contracts * 0.0001 * (_tp1_px - cost_px) * _pnl_sign
-            # 剩余段: 从 tp1_reached_idx 往后, 看是否回成本价 (打保本走)
-            remain_pnl = 0
-            for j in range(tp1_reached_idx + 1, len(rows)):
-                r = rows[j]
-                if r[0] > end_ts: break
-                if _be_touch(r):
-                    # 剩余打保本
-                    remain_pnl = 0
-                    break
-                # 8h 内没回 = 仍持仓 (标记为'open')
-                if j == len(rows) - 1:
-                    remain_pnl = half_contracts * 0.0001 * (r[4] - cost_px) * _pnl_sign
-                    break
-            gross = tp1_pnl + remain_pnl
-            teacher_net = gross - FEE
-            teacher_total += teacher_net
-            breakdown.append({
+        _is_long = (e.get('side') or 'long') == 'long'
+
+        # ★ 2026-12-16：重放窗口 = 仓位真实生命周期
+        anchor_ts = e.get('fill_ts') or e.get('ts') or 0
+        bound_ts = e.get('exit_ts') or end_ts
+        exit_px = e.get('exit_px')
+
+        # 粒度选择：1m 优先（能分清成交前影线 / 成交后价格），否则退回 15m
+        rows = None; step = None; caliber = None
+        if rows_1m:
+            lo = rows_1m[0][0]; hi = rows_1m[-1][0]
+            if lo <= anchor_ts and hi >= bound_ts:
+                rows = rows_1m; step = 60; caliber = '1m严格'
+        if rows is None:
+            # 15m 兜底：只取覆盖 [anchor, bound] 的部分；覆盖不全要标出来
+            cand = [r for r in rows_15m if r[0] >= anchor_ts - 900 and r[0] <= bound_ts]
+            if cand:
+                rows = cand; step = 900
+                caliber = '15m近似' if (cand[0][0] <= anchor_ts and cand[-1][0] >= bound_ts) else '15m残缺'
+            else:
+                rows = []; step = 900; caliber = '无K线'
+
+        rep = _teacher_tp_replay(e, rows, step, anchor_ts, bound_ts, cost_px, _is_long, exit_px, FEE)
+        caliber_used.add(caliber)
+        teacher_net = rep['teacher_net']
+
+        bd = {
+            'journal_id': e.get('id'),
+            'entry': entry,
+            'cost_basis': round(cost_px, 1),
+            'v4_2_net': v42_net,
+            'tp1_hit': rep['tp1_hit'],
+            'tp1_px': rep['tp1_px'],
+            'tp1_ts': rep['tp1_ts'],
+            'exit_ts': e.get('exit_ts'),
+            'exit_px': exit_px,
+            'caliber': caliber,
+            'remain_outcome': rep['remain_outcome'],
+        }
+        if teacher_net is None:
+            # ★ 缺出场价 → 无法重算老师体系。**两侧都不计**（配对口径）：
+            #   若老师侧剔除而 v4.2 侧保留，diff 就是在比两批不同的单 → 数字无意义。
+            #   这笔的 v4.2 净值单列在 excluded 里，不藏差额。
+            n_no_exit_px += 1
+            excluded.append({
                 'journal_id': e.get('id'),
-                'entry': entry,
-                'cost_basis': round(cost_px, 1),
+                'time_cst': datetime.fromtimestamp(e.get('ts') or 0, CST).strftime('%m-%d %H:%M'),
+                'side': e.get('side'),
+                'outcome': e.get('outcome'),
                 'v4_2_net': v42_net,
-                'teacher_net': round(teacher_net, 2),
-                'tp1_hit': tp1_hit,
-                'tp1_px': tp1_px,
-                'remain_outcome': '保本' if remain_pnl == 0 else ('持仓估' if not tp1_hit else '?'),
+                'reason': '缺 exit_px, 无法重放老师体系',
             })
-        else:
-            # TP1 未触, 跟 v4.2 一样走 SL
-            teacher_total += v42_net  # 近似
-            breakdown.append({
-                'journal_id': e.get('id'),
-                'entry': entry,
-                'v4_2_net': v42_net,
-                'teacher_net': v42_net,
-                'tp1_hit': False,
-                'note': 'TP1 未触, 与 v4.2 相同 (无差异可对照)',
-            })
+            bd['teacher_net'] = None
+            bd['v4_2_net'] = None      # 不进配对合计
+            bd['note'] = '缺 exit_px, 无法重算 (两侧均不计入对照)'
+            breakdown.append(bd)
+            continue
+        teacher_total += teacher_net
+        v42_total += v42_net
+        bd['teacher_net'] = round(teacher_net, 2)
+        breakdown.append(bd)
+
+    n_compared = sum(1 for b in breakdown if b.get('teacher_net') is not None)
     return {
-        'method': '老师 TP 体系 (50% 减半 + 推保本)',
-        'entries_compared': len(breakdown),
+        'method': '老师 TP 体系 (50% 减半 + 推保本), 1m 严格重放 [fill_ts, exit_ts]',
+        'entries_compared': n_compared,
+        'entries_in_window': len(breakdown),
         'v4_2_net_usd': round(v42_total, 2),
         'teacher_TP_net_usd': round(teacher_total, 2),
         'diff_usd': round(teacher_total - v42_total, 2),
+        'caliber': ' / '.join(sorted(caliber_used)) if caliber_used else '无',
+        'n_no_exit_px': n_no_exit_px,
+        'excluded': excluded,
         'note': '对照只算不算, 不污染 v4.2',
         'breakdown': breakdown,
         # ★ 2026-10-25: 显式暴露「已结算但 net 缺失」的单，不静默计 0
@@ -483,7 +581,7 @@ def journal_entry_view(s: dict) -> dict:
 
 
 def build_report(date_str: str) -> dict:
-    rows_15m, rows_30m, start, end = fetch_window(date_str)
+    rows_15m, rows_30m, rows_1m, start, end = fetch_window(date_str)
     win_15m = filter_window(rows_15m, start, end)
 
     # 行情
@@ -553,7 +651,8 @@ def build_report(date_str: str) -> dict:
             'entries': [journal_entry_view(s) for s in journal_window],
         },
         'real_time_note': '当前 1h score 看 scan 输出; 昨天的历史 score 当前无法回放',
-        'teacher_TP_comparison': simulate_teacher_TP(journal_window, rows_15m, start, end),
+        'teacher_TP_comparison': simulate_teacher_TP(journal_window, rows_15m, start, end,
+                                                     rows_1m=rows_1m),
     }
 
 
@@ -721,10 +820,27 @@ def render_md(report: dict) -> str:
         else:
             diff_arrow = '✓' if diff > 0 else ('✗' if diff < 0 else '=')
         lines.append(f"  差异: {diff_arrow} {diff:+.2f}U")
+        # ★ 2026-12-16：口径标注 —— 重放粒度决定结论可信度，必须写在卡上
+        cal = ttp.get('caliber')
+        if cal:
+            lines.append(f"  <i>重放口径: {cal} (窗口=[成交, 出场])</i>")
+        # ★ 2026-12-16：缺出场价 → 无法重算的单必须显式列出（不抄 v4.2 冒充）
+        n_nex = ttp.get('n_no_exit_px') or 0
+        if n_nex:
+            lines.append(f"  ⚠️ <b>{n_nex} 笔缺 exit_px 无法重算</b>（未计入老师侧合计）:")
+            for b in ttp.get('breakdown') or []:
+                if b.get('teacher_net') is None:
+                    lines.append(f"    · {(b.get('journal_id') or '?')[-15:]} {b.get('remain_outcome', '')}")
         if ttp.get('breakdown'):
             for b in ttp['breakdown'][:3]:
                 jid = (b.get('journal_id') or '?')[-15:]
-                lines.append(f"    · {jid} entry={b.get('entry')} v4.2={b['v4_2_net']:+.2f} 老师={b['teacher_net']:+.2f} {b.get('remain_outcome', '')}")
+                tnet = b.get('teacher_net')
+                vnet = b.get('v4_2_net')
+                # ★ None 安全格式化：被排除的笔两侧净值都是 None，
+                #   直接 `{:+.2f}` 会抛 TypeError 把整张卡打挂（11-08 liq_map 事故同款）。
+                tnet_s = f"{tnet:+.2f}" if tnet is not None else "—"
+                vnet_s = f"{vnet:+.2f}" if vnet is not None else "—"
+                lines.append(f"    · {jid} entry={b.get('entry')} v4.2={vnet_s} 老师={tnet_s} {b.get('remain_outcome', '')}")
         # ★ 2026-10-25：已结算但 net_usd 缺失的单必须显式列出，不许静默当 0
         nn = ttp.get('null_net_settlements') or []
         if nn:
