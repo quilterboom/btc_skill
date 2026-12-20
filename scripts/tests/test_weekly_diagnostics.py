@@ -275,6 +275,77 @@ class TestDualSampleConsistency(unittest.TestCase):
         self.assertEqual(before, after, "生成建议时改动了生产账本")
 
 
+class TestNoHardcodedFeeConclusion(unittest.TestCase):
+    """缺陷4（12-20 实测）：建议里写死「覆盖不了手续费」= 与同屏净盈亏自相矛盾。
+
+    12-20 周报实测：全样本每笔毛 +6.33U **已越过** 4.85U 手续费线
+    （fee_drag.gross_above_fee=True，全样本净 +41.41U 为正），
+    但建议文案仍写「每笔毛 +6.33U 覆盖不了手续费」——
+    跟同屏「净盈亏 +41.41U」直接打架，方向指错。
+
+    ★ 通则：**结论必须跟数字同源**。影响面/门槛达成与否当场算，不写死。
+    """
+
+    def _recs(self):
+        import feedback_loop
+        return feedback_loop.data_backed_recommendations({})
+
+    def test_fee_conclusion_matches_computed_gross_above_fee(self):
+        """全样本越过手续费线时，文案不能说「覆盖不了」。"""
+        from weekly_scope import (iso_week_window, trusted_records,
+                                  PROD_JOURNAL)
+        import weekly_diagnostics as wd
+        lo, hi, _ = iso_week_window()
+        recs = trusted_records(PROD_JOURNAL, window=(lo, hi))
+        fd = wd.fee_drag(recs)
+        if not fd["gross_above_fee"]:
+            self.skipTest("本周全样本未越过手续费线，本断言不适用")
+        blob = " ".join(str(v) for r in self._recs() for v in r.values())
+        # 「覆盖不了」只能出现在**分组**（EMA 路径）的语境里，不能指全样本
+        for r in self._recs():
+            for field in ("title", "evidence", "action"):
+                txt = str(r.get(field, ""))
+                if "覆盖不了" in txt:
+                    self.assertNotIn(f"每笔毛 {fd['avg_gross_usd']:+.2f}U 覆盖不了",
+                                     txt,
+                                     f"建议[{r['title'][:20]}]的 {field} 把全样本"
+                                     f"（每笔毛 {fd['avg_gross_usd']:+.2f}U，已越过"
+                                     f" {fd['fee_per_trade']}U 线）说成覆盖不了手续费")
+
+    def test_fee_title_states_actual_avg_gross(self):
+        """手续费类建议标题必须带上当场算出的每笔毛数字，不能只写死 4.85U。"""
+        recs = [r for r in self._recs() if "手续费门槛" in r.get("title", "")]
+        self.assertTrue(recs, "应产出手续费门槛类建议")
+        for r in recs:
+            self.assertNotIn("必须越过 4.85U", r["title"],
+                             f"标题写死阈值 = 与本周数据脱节: {r['title']}")
+            self.assertRegex(r["title"], r"\+?-?\d+\.\d+U",
+                             f"标题必须带当场算出的数字: {r['title']}")
+
+    def test_guard_rec_title_share_is_computed_not_hardcoded(self):
+        """guard 建议标题的「占亏损大头」必须换成当场算的占比。
+
+        12-13 那次只修了 issues 路径的 impact 文案，**建议标题**漏了。
+        """
+        recs = [r for r in self._recs()
+                if "guard 主动防御" in r.get("title", "")]
+        for r in recs:
+            self.assertNotIn("占亏损大头", r["title"],
+                             f"标题写死「占亏损大头」= 硬编码断言: {r['title']}")
+            self.assertNotIn("每笔必亏", r["title"],
+                             f"标题写死「每笔必亏」= 硬编码断言: {r['title']}")
+            self.assertIn("占本周亏损", r["title"],
+                          f"标题必须给当场算的占比: {r['title']}")
+
+    def test_no_hardcoded_fee_claim_in_source(self):
+        """源码里不能再出现写死的「每笔毛 ... 覆盖不了手续费」模板。"""
+        from pathlib import Path
+        src = Path("/root/skills/btc-gate-intraday-strategy/feedback_loop.py") \
+            .read_text(encoding="utf-8")
+        self.assertNotIn("覆盖不了手续费。", src,
+                         "反馈闭环里还留有写死的「覆盖不了手续费」文案")
+
+
 class TestWeeklyReportDedup(unittest.TestCase):
     """周报跨进程判重：重跑 cron 不得重复推送。
 

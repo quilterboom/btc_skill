@@ -399,6 +399,16 @@ def data_backed_recommendations(analysis_result: dict) -> list:
         print(f"⚠ 训练侧诊断不可用: {e}")
         td = None
 
+    def _net_of(t: dict) -> float:
+        """单笔净值（真实成交价口径优先）—— 与 issues 路径同一口径。"""
+        v = t.get("net_usd_fill_basis")
+        if v is None:
+            v = t.get("net_usd") or 0
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
     def _cross(path_name: str) -> tuple[str, bool | None]:
         """返回（训练侧证据文字, 方向是否一致）。
 
@@ -433,6 +443,24 @@ def data_backed_recommendations(analysis_result: dict) -> list:
             tp1_cmp = "而本周 TP1 命中路径 **0 笔**（无样本，不能引用其历史均值）"
         ema_x, ema_same = _cross("EMA 预警")
         ema_conflict = (ema_same is False)
+        # ★ 2026-12-20 修：原来写死「每笔毛 {X}U **覆盖不了**手续费」。
+        #   那是硬编码断言 —— 12-20 实测本周每笔毛 +6.33U > 手续费 4.85U
+        #   （fee_drag.gross_above_fee=True，全样本净 +41.41U 为正），
+        #   报告却说「覆盖不了」= 与同屏的净盈亏自相矛盾，方向指错。
+        #   ★ display-integrity 通则：影响面/结论必须**当场从数据算**。
+        #   改成按 gross_above_fee 分支出两种说法；并把「真正的问题」点明：
+        #   全样本越过手续费线，但**分组后**EMA 预警路径每笔毛低于手续费线。
+        _fee_cover = (
+            f"每笔毛 {fd['avg_gross_usd']:+.2f}U 已越过 {fd['fee_per_trade']}U 手续费线"
+            if fd.get("gross_above_fee") else
+            f"每笔毛 {fd['avg_gross_usd']:+.2f}U 覆盖不了 {fd['fee_per_trade']}U 手续费"
+        )
+        _ema_fee = (
+            f"，但**分组后** EMA 预警路径每笔毛 {ema['avg_gross_usd']:+.2f}U "
+            f"仍低于 {fd['fee_per_trade']}U 手续费线"
+            if ema["avg_gross_usd"] < fd["fee_per_trade"] else
+            f"，且 EMA 预警路径每笔毛 {ema['avg_gross_usd']:+.2f}U 也越过手续费线"
+        )
         recs.append({
             "title": "出场机制：EMA 预警退化成「首个盈利 tick 就减 70%」",
             "evidence": (
@@ -441,7 +469,7 @@ def data_backed_recommendations(analysis_result: dict) -> list:
                 f"{tp1_cmp}。"
                 f"全样本毛 {gross_all:+.2f}U vs 手续费 {fd['fees_usd']:.2f}U"
                 f"（{fd['n']} 笔 × {fd['fee_per_trade']}U）→ "
-                f"每笔毛 {fd['avg_gross_usd']:+.2f}U 覆盖不了手续费。"
+                f"{_fee_cover}{_ema_fee}。"
                 f"预警延迟中位 {el['latency_median_s']}s、触发时浮盈中位 {el['profit_pts_median']} 点。"
                 + (f"{ema_x}。" if ema_x else "")
             ),
@@ -460,8 +488,23 @@ def data_backed_recommendations(analysis_result: dict) -> list:
     if g and g["n"] >= 3:
         g_x, g_same = _cross("guard 主动防御")
         g_conflict = (g_same is False)
+        # ★ 2026-12-20 修：标题写死「本周每笔必亏，占亏损大头」。
+        #   12-13 那次只修了 **issues** 路径的 impact 文案，**建议标题**漏了
+        #   —— 同一类硬编码断言在另一个出口还活着（12-20 实测本周 guard 2 笔
+        #   占亏损 29%，并非「大头」；n<3 时这条建议不触发，属于潜伏缺陷）。
+        #   ★ 通则：修硬编码断言要 grep **所有**出口（issue/detail/title/
+        #   action/evidence），修一处不算修完。
+        #   标题改为**当场算**：笔数 / 胜数 / 实际占本周亏损百分比。
+        _g_loss_total = sum(v for v in (_net_of(t) for t in week) if v < 0)
+        _g_share = (abs(g["net_usd"] / _g_loss_total * 100)
+                    if _g_loss_total < 0 else None)
+        _g_win = sum(1 for t in week
+                     if t.get("guard_partial_done") and _net_of(t) > 0)
+        _g_title = (f"guard 主动防御：本周 {g['n']} 笔、胜 {_g_win} 笔"
+                    + (f"，占本周亏损 {_g_share:.0f}%" if _g_share is not None
+                       else "（本周无亏损单，无占比）"))
         recs.append({
-            "title": "guard 主动防御：本周每笔必亏，占亏损大头",
+            "title": _g_title,
             "evidence": (
                 f"guard 路径 {g['n']} 笔，毛 {g['gross_usd']:+.2f}U、"
                 f"每笔毛 {g['avg_gross_usd']:+.2f}U，持仓中位 {g['hold_median_h']}h。"
@@ -505,12 +548,29 @@ def data_backed_recommendations(analysis_result: dict) -> list:
 
     # ── 建议 4：手续费门槛（可立即做的检查）──────────────────────────
     if fd["n"] >= 5:
+        # ★ 2026-12-20 修：标题写死「每笔毛收益**必须**越过 4.85U 才值得开仓」。
+        #   12-20 实测本周全样本每笔毛 +6.33U **已越过** 4.85U 手续费线
+        #   （净 +41.41U 为正）—— 标题却说「必须越过」，跟同屏证据自相矛盾，
+        #   且把「全样本已过关」误报成「还没过关」。
+        #   真正的问题是**分组后**：EMA 预警路径每笔毛 +3.67U 仍低于手续费线。
+        #   标题改为按 gross_above_fee 分支，只陈述**成立的条件**不写死结论。
+        _fee_title = (
+            f"手续费门槛：全样本每笔毛 {fd['avg_gross_usd']:+.2f}U 已越过 "
+            f"{fd['fee_per_trade']}U 线，但**分组后**仍有过不了的路径"
+            if fd.get("gross_above_fee") else
+            f"手续费门槛：每笔毛收益必须越过 {fd['fee_per_trade']}U 才值得开仓"
+        )
         recs.append({
-            "title": "手续费门槛：每笔毛收益必须越过 4.85U 才值得开仓",
+            "title": _fee_title,
             "evidence": (
                 f"本周 {fd['n']} 笔，毛 {fd['gross_usd']:+.2f}U，手续费 {fd['fees_usd']:.2f}U，"
                 f"净 {fd['net_usd']:+.2f}U；每笔毛 {fd['avg_gross_usd']:+.2f}U vs "
                 f"手续费 {fd['fee_per_trade']}U/笔。"
+                + (f"EMA 预警路径 {ema['n']} 笔、每笔毛 {ema['avg_gross_usd']:+.2f}U"
+                   f"（{'低于' if ema['avg_gross_usd'] < fd['fee_per_trade'] else '越过'}"
+                   f" {fd['fee_per_trade']}U 线）—— "
+                   f"{'这条路径本身覆盖不了手续费' if ema['avg_gross_usd'] < fd['fee_per_trade'] else '这条路径已覆盖手续费'}；"
+                   if ema and ema["n"] >= 3 else "")
                 + (f"EMA 预警前提在进场时已成立 {ep['established']}/{ep['checkable']}"
                    f"（{ep['pct']}%）—— 预警前提先天成立，它拦不住接飞刀的单。"
                    if ep["pct"] is not None else "")
