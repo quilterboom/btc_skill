@@ -303,7 +303,8 @@ def load_journal_window(start: int, end: int) -> list[dict]:
 
 # ---------- 老师策略 TP 对照 (非生产, 只算不算) ----------
 def _teacher_tp_replay(e: dict, rows: list, step: int, anchor_ts: int, bound_ts: int,
-                        cost_px: float, is_long: bool, exit_px, FEE: float = 4.85) -> dict:
+                        cost_px: float, is_long: bool, exit_px, FEE: float = 4.85,
+                        exit_ts: int = 0) -> dict:
     """在 [anchor_ts, bound_ts] 窗口内按老师 TP 体系重放一笔。
 
     ★ 2026-12-16 重写（修 12-09 / 12-10 / 12-15 三份 findings 记的三个独立缺陷）：
@@ -335,13 +336,39 @@ def _teacher_tp_replay(e: dict, rows: list, step: int, anchor_ts: int, bound_ts:
     _be_touch = (lambda r: r[3] <= cost_px) if is_long else (lambda r: r[2] >= cost_px)
     _tp1_px_of = (lambda r: r[2]) if is_long else (lambda r: r[3])
 
+    # ★ 2026-12-22 修 **出场那根 bar 不能用来证明「TP1 触达」**（12-21 生产实测）：
+    #   journal 的 `exit_ts` 记的是**出场那根 bar 的起点 ts**（settler 写 bar ts），
+    #   真实出场成交发生在那根 bar **内部的某一秒** → 该 bar 里「出场之后」的价格
+    #   （高点/影线）会被误记成 TP1 腿。
+    #   实测 BTC_USDT-1797785119-long（12-21 生产真实单）：
+    #     真实出场 = 00:51:04.8 @46574.2（Gate 逐笔 tick 级核对）
+    #     卡片对照记的 TP1 = 46858.5 @00:51:36.9 = **出场后 32 秒**
+    #     → 整条「老师优于 v4.2 +13.33U」是伪造的；修正后差异 = **-1.92U（老师更差）**
+    #   修法：**出场那根 bar 不参与 TP1 触达判定** —— 宁可少算一条腿，
+    #   不可造出一条物理上不可能的腿（同「重建不出来就不编」纪律）。
+    #
+    #   ★ 只有**真实出场**（exit_ts 存在）才需要排除出场 bar。
+    #     没有 exit_ts 时 bound_ts = end_ts（当日 24 点），那根 bar 里没有
+    #     「出场之后」的概念，不该被砍 —— 否则整段窗口被清空（null-net 回归）。
+    #     这时退回旧口径：`r[0] > bound_ts` 才停。
+    exit_bar_ts = (int(exit_ts) // step) * step if exit_ts else None
+
     tp1_hit = False; tp1_px = None; tp1_ts = None
     be_ts = None; last_close = None
     for r in rows:
         if r[0] + step <= anchor_ts:
             continue            # 整根 bar 都在成交之前 → 跳过
-        if r[0] > bound_ts:
-            break               # 出场之后 → 停止（★ 核心修复 ①）
+        # ★ 上界：出场之后停止（12-16 核心修复 ①）。
+        #   出场那根 bar 本身**不参与 TP1 触达判定**（12-22 修），
+        #   但它**仍要参与「回本」判定**（出场价就是那根 bar 上的成交价）。
+        in_exit_bar = exit_bar_ts is not None and r[0] == exit_bar_ts
+        if r[0] > bound_ts or (exit_bar_ts is not None and r[0] > exit_bar_ts):
+            break               # 出场之后 → 停止
+        if in_exit_bar:
+            # 出场那根 bar：只用来判「回本」，不判 TP1 触达
+            if tp1_hit and _be_touch(r):
+                be_ts = r[0]
+            continue
         last_close = r[4]
         if not tp1_hit:
             if _tp1_touch(r):
@@ -487,7 +514,8 @@ def simulate_teacher_TP(journal_entries: list, rows_15m: list, start_ts: int, en
             else:
                 rows = []; step = 900; caliber = '无K线'
 
-        rep = _teacher_tp_replay(e, rows, step, anchor_ts, bound_ts, cost_px, _is_long, exit_px, FEE)
+        rep = _teacher_tp_replay(e, rows, step, anchor_ts, bound_ts, cost_px, _is_long,
+                                  exit_px, FEE, exit_ts=e.get('exit_ts') or 0)
         caliber_used.add(caliber)
         teacher_net = rep['teacher_net']
 
