@@ -334,7 +334,20 @@ def _teacher_tp_replay(e: dict, rows: list, step: int, anchor_ts: int, bound_ts:
     half = full / 2
     _tp1_touch = (lambda r: r[2] >= tp1_target) if is_long else (lambda r: r[3] <= tp1_target)
     _be_touch = (lambda r: r[3] <= cost_px) if is_long else (lambda r: r[2] >= cost_px)
-    _tp1_px_of = (lambda r: r[2]) if is_long else (lambda r: r[3])
+    # ★ 2026-12-23 修 **TP1 腿的成交价必须是挂单价，不是那根 bar 的极值**：
+    #   老师的 TP1 是**限价挂单**（成本 × 1.006 / × 0.994），触价即成交，
+    #   成交价 = 挂单价。**K 线影线只留证，不改数字**（skill btc-position-ops
+    #   「老师单落账」纪律：出场价按挂单点落账）。
+    #   旧写法 `_tp1_px_of = bar.high / bar.low` 记的是**那根 bar 的最高/最低价**，
+    #   → 老师侧每笔 TP1 腿都按最有利价成交 → 系统性虚高老师表现。
+    #   实测 12-22（`1797928208-long`）：bar high 45616.2 vs 挂单价 45509.33
+    #   → 老师侧 +16.06U，按挂单价应是 +10.15U，虚高 **5.91U**；
+    #   整卡「老师优于 v4.2 +13.12U」应为 **+7.21U**。
+    #   老师自己账本的铁证（teacher_trades.jsonl）：TP1 腿一律按挂单价记账
+    #   —— #17 @77646（= tp1）、#18 @78599（= tp1）、#21 @68977（= tp1）、#22 @59700（= tp1）。
+    #   ⚠️ 触达判定仍用 bar 的极值（high/low ≥/≤ 挂单价）—— 那只回答「触没触达」；
+    #     成交价一律 = 挂单价。
+    _tp1_fill_px = tp1_target
 
     # ★ 2026-12-22 修 **出场那根 bar 不能用来证明「TP1 触达」**（12-21 生产实测）：
     #   journal 的 `exit_ts` 记的是**出场那根 bar 的起点 ts**（settler 写 bar ts），
@@ -372,7 +385,7 @@ def _teacher_tp_replay(e: dict, rows: list, step: int, anchor_ts: int, bound_ts:
         last_close = r[4]
         if not tp1_hit:
             if _tp1_touch(r):
-                tp1_hit = True; tp1_px = _tp1_px_of(r); tp1_ts = r[0]
+                tp1_hit = True; tp1_px = _tp1_fill_px; tp1_ts = r[0]
             continue
         # TP1 已触 → 剩余段找「回本」
         if _be_touch(r):

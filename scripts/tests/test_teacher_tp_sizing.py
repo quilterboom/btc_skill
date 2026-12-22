@@ -141,12 +141,23 @@ class TestTeacherTPSizing(unittest.TestCase):
         """老师 TP 毛利必须是「真实仓位」级别的数，不是压缩 100 倍的版本。
 
         老写法：half=3.29 张 → 毛利 ≈ +0.20U → 净额 ≈ -4.65U
-        修  后：half=329.44 张 → 毛利 ≈ +32.1U → 净额 ≈ +27.3U
+        修仓位后：half=328.85 张 → 毛利 ≈ +15.0U → 净额 ≈ +10.15U
+
+        ★ 2026-12-23：毛利按**挂单价**算（成本 × 1.006 = 76519.1），
+        不是 bar high 76999.5（那是 K 线影线 ≠ 成交价）。
+        此前本断言按 bar high 校准成「> 20U / 约 +27U」，是把 bug 固化成了期望值。
+        本测试的**语义不变量**是「真实仓位级别、非压缩 100 倍」，与成交价口径无关。
         """
         r = self._run(REAL_HAMMER)
         teacher_net = r['teacher_TP_net_usd']
-        self.assertGreater(teacher_net, 20.0,
-                           f"老师 TP 净额应约 +27U（真实仓位），实际 {teacher_net}——"
+        # 真实仓位 + 挂单价口径：half × 0.0001 × (成本×1.006 − 成本) − 手续费
+        cost = 76023.0
+        half = cbv.canonical_contracts(cost) / 2
+        expected = half * 0.0001 * (cost * 1.006 - cost) - 4.85
+        self.assertAlmostEqual(teacher_net, expected, places=1,
+                               msg=f"老师 TP 净额应约 {expected:.2f}U（真实仓位 × 挂单价）")
+        self.assertGreater(teacher_net, 5.0,
+                           f"老师 TP 净额应为真实仓位级别（> +5U），实际 {teacher_net}——"
                            f"若接近 -4.65 说明仓位又被压缩了")
         # 老写法的值：净额 = 压缩后的毛利 - 手续费
         self.assertNotAlmostEqual(teacher_net, -4.65, places=1,

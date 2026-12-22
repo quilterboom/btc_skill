@@ -88,15 +88,21 @@ class TestShortDirection(unittest.TestCase):
         bd = r['breakdown'][0]
         self.assertTrue(bd['tp1_hit'],
                         "空单 TP1 必须命中——价格跌到 80500 < TP1 80618.6")
-        self.assertAlmostEqual(bd['tp1_px'], 80500.0, places=1,
-                               msg="空单 TP1 成交价应取该 bar 的 low")
+        # ★ 2026-12-23：成交价 = **挂单价**（成本 × 0.994），不是那根 bar 的 low。
+        #   限价挂单触价即成交，成交价 = 挂单价；K 线影线只留证不改数字
+        #   （老师自己账本 #22 的 data_quality：「老师单一律按挂单点落账……
+        #   不按 K 线影线低点 59678.0 上修 —— K 线影线 ≠ 成交价」）。
+        #   本断言此前写死 80500.0（= bar low）= 把 bug 固化成期望值。
+        self.assertAlmostEqual(bd['tp1_px'], PX * 0.994, places=1,
+                               msg="空单 TP1 腿成交价必须是挂单价 80618.6，不是 bar low 80500")
 
     def test_short_pnl_sign_is_negative_multiplied(self):
         """空单 TP1 毛利必须为正（跌了才赚），不能是负数。"""
         r = self._run(SHORT_TP1, _rows_for_short_tp1())
-        tp1_gross = HALF * 0.0001 * (80500.0 - PX) * -1.0
+        # ★ 2026-12-23：按挂单价 80618.6 算毛利（不是 bar low 80500）
+        tp1_gross = HALF * 0.0001 * (PX * 0.994 - PX) * -1.0
         self.assertGreater(tp1_gross, 0.0,
-                           "空单 TP1 腿毛利应为正（跌 605 点 × 空单符号）")
+                           "空单 TP1 腿毛利应为正（跌 486.6 点 × 空单符号）")
         # 老师 TP 净利 = TP1腿毛利 + 剩余打保本(0) - 手续费
         self.assertAlmostEqual(r['teacher_TP_net_usd'], round(tp1_gross - 4.85, 2),
                                places=1)
@@ -140,7 +146,10 @@ class TestLongDirectionUnchanged(unittest.TestCase):
                                    BASE_TS, BASE_TS + 86400)
         bd = r['breakdown'][0]
         self.assertTrue(bd['tp1_hit'])
-        self.assertAlmostEqual(bd['tp1_px'], 76999.5, places=1)
+        # ★ 2026-12-23：成交价 = 挂单价（成本 × 1.006），不是 bar high 76999.5。
+        #   此前写死 bar high = 把 bug 固化成期望值。
+        self.assertAlmostEqual(bd['tp1_px'], 76000.0 * 1.006, places=1,
+                               msg="多头 TP1 腿成交价必须是挂单价 76536.0，不是 bar high 76999.5")
 
     def test_long_net_positive(self):
         r = dr.simulate_teacher_TP([self.LONG_TP1], self.ROWS,
